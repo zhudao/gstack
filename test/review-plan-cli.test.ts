@@ -151,7 +151,7 @@ describe('gstack-review-plan', () => {
     expect(spawnSync(BIN, [], { encoding: 'utf8', timeout: 10_000 }).status).toBe(2);
     expect(run(repo({ 'a.md': 'x' }), ['--last', 'later']).status).toBe(2);
   });
-  test('scratch under .gstack/tmp/ is ignored, a subdirectory run plans the whole repository, and --adversarial-ran drops the repeat adversarial pass', () => {
+  test('scratch under .gstack/tmp/ is ignored, a subdirectory run plans the whole repository, and --adversarial-ran drops the repeat adversarial pass but keeps the outside voice on code (GST-4140)', () => {
     const r = repo({ 'docs/a.md': '# a\n' });
     fs.mkdirSync(path.join(r.dir, '.gstack', 'tmp'), { recursive: true });
     fs.writeFileSync(path.join(r.dir, '.gstack', 'tmp', 'fix-check-list.ts'), 'export const x = 1;\n');
@@ -165,7 +165,8 @@ describe('gstack-review-plan', () => {
     expect(run(code, repeat).stdout).toContain('DISPATCH: adversarial-native adversarial effort=full');
     const ran = run(code, [...repeat, '--adversarial-ran']).stdout;
     expect(ran).not.toContain('DISPATCH: adversarial-native');
-    expect(ran).toContain('SKIP: adversarial-native and outside-voice (run once per invocation)');
+    expect(ran).toContain('SKIP: adversarial-native (run once per invocation)');
+    expect(ran).toContain('DISPATCH: outside-voice outside-voice effort=host');
   });
 });
 
@@ -228,10 +229,11 @@ describe('gstack-review-plan: the full round 2 on a small fix range (GSTA-152 D6
   }
   const pass2 = ['--pass', '1', '--last', 'full', '--fixed-blocking', '--adversarial-ran', '--pass1-depth', 'standard'];
   const full1 = ['--pass', '1', '--last', 'full', '--fixed-blocking', '--adversarial-ran', '--pass1-depth', 'full'];
-  test('--range-base with a small fix range plans a full pass 2 with the batched specialist, the Red Team and the native adversarial, and no fix-check', () => {
+  test('--range-base with a small fix range plans a full pass 2 with the batched specialist, the Red Team, the native adversarial and the outside voice, and no fix-check', () => {
     const { r, rangeBase } = fixed(24);
     const out = run(r, [...pass2, '--range-base', rangeBase]).stdout;
-    expect(out).toMatch(/^REVIEW_PLAN: class=code pass=2 next=full dispatches=3 /m);
+    expect(out).toMatch(/^REVIEW_PLAN: class=code pass=2 next=full dispatches=4 /m);
+    expect(out).toContain('DISPATCH: outside-voice outside-voice effort=host');
     expect(out).toContain(`FIX_RANGE: runtime_lines=24 base=${rangeBase}`);
     expect(out).toMatch(/^NEXT: full \(a blocking finding was fixed on a light diff with 24 runtime lines in the fix range: full pass on the range, never a scoped pass, so every reader is in the pass record \(GST-3562\)\)$/m);
     expect(out).not.toContain('DISPATCH: fix-check');
@@ -307,10 +309,10 @@ describe('gstack-review-plan: the full round 2 on a small fix range (GSTA-152 D6
 //   says "ship with it as a ruled note" and names no command finish reads; seam=bin/gstack-review-plan --post-review
 describe('gstack-review-plan --post-review stop names the edit ruling (GST-3775)', () => {
   test('a fix after the read-only final review prints gstack-approvals rule --finding edit:<path> at the stop head', () => {
-    const r = repo({ 'src/a.ts': 'export const a = 1;\n', 'src/gone.ts': 'export const g = 0;\n' });
+    const r = repo({ 'src/a.ts': 'export const a = 1;\n', 'src/gone.ts': 'export const g = 0;\n', 'src/old b.ts': 'export const s = 0;\n' });
     const git = (...a: string[]) => spawnSync('git', a, { cwd: r.dir, encoding: 'utf8', timeout: 10_000 }).stdout.trim();
     const passHead = git('rev-parse', 'HEAD');
-    fs.rmSync(path.join(r.dir, 'src/gone.ts'));
+    fs.rmSync(path.join(r.dir, 'src/gone.ts')); fs.rmSync(path.join(r.dir, 'src/old b.ts'));
     const odd = "src/q'$(id)`;x|y.ts";
     fs.appendFileSync(path.join(r.dir, 'src/a.ts'), 'export const b = 2;\n'); fs.writeFileSync(path.join(r.dir, 'src/a b.ts'), 'export const c = 3;\n');
     fs.writeFileSync(path.join(r.dir, odd), 'export const d = 4;\n');
@@ -319,13 +321,13 @@ describe('gstack-review-plan --post-review stop names the edit ruling (GST-3775)
     const p = run(r, ['--pass', '3', '--last', 'full', '--range-base', passHead, '--post-review']);
     expect(p.status, p.stderr).toBe(0);
     expect(p.stdout).toContain("a fix followed the read-only final review: the lane's Captain decides (R51)");
-    expect(p.stdout).toContain(`record that ruling once per edited path (each path shell-quoted; the owner-ref is the relay this open /gstack-ship run needs): gstack-approvals rule --finding 'edit:src/a.ts' --head ${head} --reason '<why`);
-    expect(p.stdout).toContain("'src/a b.ts' cannot be ruled (a finding holds no whitespace), so an edit there keeps the fix and runs /gstack-ship again");
-    expect(p.stdout).toContain("; a deletion ('src/gone.ts') cannot be ruled, so it keeps the fix and runs /gstack-ship again");
+    expect(p.stdout).toContain(`record that ruling once per changed path, a deleted path too and both paths of a rename (each path shell-quoted; the owner-ref is the relay this open /gstack-ship run needs): gstack-approvals rule --finding 'edit:src/a.ts' --head ${head} --reason '<why`);
+    expect(p.stdout).toContain("'src/a b.ts', 'src/old b.ts' cannot be ruled (a finding holds no whitespace), so a change there keeps the fix and runs /gstack-ship again");
+    expect(p.stdout).not.toContain('a deletion (');
     const findings = [...p.stdout.split('\n').find(l => l.startsWith('NEXT: '))!.matchAll(/gstack-approvals rule --finding ('(?:[^']|'\\'')*') --head /g)].map(m => m[1]!);
-    expect(findings).toHaveLength(2);
+    expect(findings).toHaveLength(3);
     const parsed = spawnSync('sh', ['-c', `printf '%s\\n' ${findings.join(' ')}`], { cwd: r.dir, encoding: 'utf8', timeout: 10_000 });
-    expect(parsed.stdout).toBe(`edit:src/a.ts\nedit:${odd}\n`);
+    expect(parsed.stdout).toBe(`edit:src/a.ts\nedit:src/gone.ts\nedit:${odd}\n`);
     expect(run(r, ['--pass', '3', '--last', 'full', '--range-base', passHead, '--fixed-below']).stdout).not.toContain('--finding edit:');
   }, 30_000);
 });
@@ -389,4 +391,50 @@ describe('gstack-review-plan honours edit rulings in the fix range (GST-3814)', 
     expect(q.stdout).toContain('RULED_EDIT_REFUSED: src/a.ts (');
     expect(q.stdout).not.toMatch(/^RULED_EDIT: /m);
   }, 60_000);
+});
+
+// Value: protects=--pass counts the full passes this /ship run already finished, and a value the run's own review log contradicts is refused
+//   before it plans; fails_when=--pass 2 after one logged pass plans the read-only final review and spends round 2 (GSTA-891);
+//   seam=gstack-review-plan with an open run record and this branch's review log in the state root; no_claim=runs with no open record
+describe('gstack-review-plan: --pass is the finished pass count', () => {
+  const code = Array.from({ length: 80 }, (_, i) => `export const v${i} = ${i};`).join('\n') + '\n';
+  const open = (r: { dir: string; state: string }, passes: number[]) => {
+    const git = (...a: string[]) => spawnSync('git', a, { cwd: r.dir, encoding: 'utf8', timeout: 10_000 }).stdout.trim();
+    const started = new Date(Date.now() - 60_000).toISOString();
+    fs.writeFileSync(path.resolve(r.dir, git('rev-parse', '--git-path', 'gstack-ship-run')), JSON.stringify({ v: 1, run: 'ship-test', state: 'open', head: git('rev-parse', 'HEAD'), started_at: started, beat_at: started }));
+    const slug = spawnSync(path.join(import.meta.dir, '..', 'bin', 'gstack-slug'), ['--get', 'REPO_SLUG'], { cwd: r.dir, encoding: 'utf8', timeout: 10_000, env: { ...process.env, GSTACK_STATE_ROOT: r.state } }).stdout.trim();
+    const dir = path.join(r.state, 'projects', slug);
+    fs.mkdirSync(dir, { recursive: true });
+    const old = { skill: 'review', via: 'ship', pass: 1, timestamp: new Date(Date.now() - 3_600_000).toISOString() };
+    fs.writeFileSync(path.join(dir, 'feat-reviews.jsonl'), [old, ...passes.map(pass => ({ skill: 'review', via: 'ship', pass, commit_full: `head${pass}`, timestamp: new Date().toISOString() }))].map(row => JSON.stringify(row) + '\n').join(''));
+  };
+
+  test('the help says --pass is the passes already finished, not the next pass number', () => {
+    const help = spawnSync(BIN, ['--help'], { encoding: 'utf8', timeout: 10_000 }).stdout;
+    expect(help).toMatch(/--pass <n>\s+full review passes this \/ship run already finished/);
+    expect(help).toContain('not the number of the pass about to run');
+  });
+
+  test('the plan prints the finished count and the --pass to give after the next pass', () => {
+    const r = repo({ 'src/a.ts': code });
+    expect(run(r, []).stdout).toContain('PASS_COUNT: finished=0 next_pass=1 (after pass 1 finishes, plan again with --pass 1 --last full)');
+    expect(run(r, ['--pass', '1', '--last', 'full', '--fixed-blocking']).stdout).toContain('PASS_COUNT: finished=1 next_pass=2 (after pass 2 finishes, plan again with --pass 2 --last full)');
+  });
+
+  test('inside an open /ship run, --pass must match the passes its review log holds', () => {
+    const r = repo({ 'src/a.ts': code });
+    open(r, [1]);
+    const wrong = run(r, ['--pass', '2', '--last', 'full', '--fixed-blocking']);
+    expect(wrong.status).toBe(2);
+    expect(wrong.stderr).toContain('--pass 2 says 2 full passes finished, but the review log holds 1 for /ship run ship-test');
+    expect(wrong.stderr).toContain('rerun with --pass 1');
+    expect(wrong.stdout).toBe('');
+    const right = run(r, ['--pass', '1', '--last', 'full', '--fixed-blocking']);
+    expect(right.status).toBe(0);
+    expect(right.stdout).toMatch(/^NEXT: full /m);
+    expect(run(r, []).status).toBe(0);
+    open(r, [1, 2, 2]);
+    expect(run(r, ['--pass', '2', '--last', 'full']).status).toBe(0);
+    expect(run(r, ['--pass', '1', '--last', 'full', '--fixed-blocking']).stderr).toContain('the review log holds 2');
+  });
 });

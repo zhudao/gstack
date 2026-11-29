@@ -7,7 +7,7 @@
  *   gstack-review-dispatch sent --ledger <f> --role <role> [--name <n>] --sent <file>  the prompt actually passed; mismatch fails
  *   gstack-review-dispatch collect --ledger <f> --role <role> [--name <n>] --output <file> --merged <file>
  *   gstack-review-dispatch judge --ledger <f> --merged <file> --judged <file>        no drop, no downgrade
- *   gstack-review-dispatch verify --ledger <f> [--targeted-out <file>]               replay every hash and the judgment
+ *   gstack-review-dispatch verify --ledger <f> [--targeted-out <f>] [--outside-voice-out <f>]  replay every hash and the judgment
  *   gstack-review-dispatch pass --base <b> --out <dir> --pass <id> [-- plan flags]  the pass's staged manifest
  *   gstack-review-dispatch show|stage|chunk|mark|retry --manifest <f> ...            one manifest step
  *   gstack-review-dispatch program [--ledger <f>]                                    the checked-in Capy pass program
@@ -23,7 +23,8 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { EXIT, exitTableHelp } from '../lib/headless-artifacts';
 import { BRIEF_ROLES, BriefError, briefFile, checkReviewedTree, checkoutRoot, checkoutTree, promptHash, renderBrief, sectionTexts, sliceDiff, sliceNote, withWorkspace, type BriefRole, type Slots, type TreeCheck } from '../lib/review-brief';
-import { cleanMarkers, collect, fixableRaises, mayBeUnavailable, parseReply, readJsonl, readLedger, readerKey, recordJudgment, recordSent, appendEvent, verify, type JudgedLine, type MergedLine, type VerdictCheck, type VerifyRow } from '../lib/review-ledger';
+import { cleanMarkers, collect, fixableRaises, mayBeUnavailable, outsideVoiceRecord, parseReply, readJsonl, readLedger, readerKey, recordJudgment, recordSent, appendEvent, verify, type JudgedLine, type MergedLine, type VerdictCheck, type VerifyRow } from '../lib/review-ledger'
+import { outsideProvenance, sameFamily } from '../lib/outside-voice-record';
 import { SLICE_CAP, listSha, planNote, planSlices, selectionNames, sliceMembers, sliceOf, sliceSelection, verifySlices } from '../lib/review-slices';
 import { buildManifest, checklistFile, chunkCount, chunkOf, manifestPath, markReader, planCyberRetry, readManifest, renderStage, withAuditModel, writeManifest, STAGES, type Extra, type Manifest, type PassReader, type ReaderState, type Stage } from '../lib/review-pass';
 import { classifyOutsideReview } from '../lib/outside-review-result';
@@ -61,6 +62,10 @@ const HELP = `gstack-review-dispatch — verbatim reviewer briefs and loss-free 
   sent --ledger <f> --role <role> [--name <n>] --sent <file>
       the exact prompt a dispatch passed: BRIEF_SENT: … match, or BRIEF_MISMATCH: … (exit 1; the pass is not reviewed)
   collect --ledger <f> --role <role> [--name <n>] --output <file> --merged <merged.jsonl> [--manifest <f>]
+          [--outside-model <id> --outside-provider <p> --native-model <id>]   (the outside voice only)
+      the outside voice's provenance comes from those flags or else its reply's closing OUTSIDE_STATUS: line (model=, provider=);
+      the family always comes from the model id. A read in the native model's family is COLLECT_SAME_FAMILY (exit 1, nothing
+      merged): never outside coverage (GST-4140)
       the reader's raw output: hashes it and appends each finding to merged.jsonl with its label as written. A reply with
       no finding must carry its brief's clean marker (NO FINDINGS; the Recommendation: line for the voices); without one it is
       COLLECT_NOT_REVIEWED (exit 1): a refusal, an empty reply or a reader that never saw the diff, and verify reports NOT_COLLECTED
@@ -74,7 +79,11 @@ const HELP = `gstack-review-dispatch — verbatim reviewer briefs and loss-free 
       duplicate folds into one at least as severe); added and promoted findings need a reason. JUDGMENT: ok …, or
       JUDGMENT_REJECTED: dropped=… downgraded=… (exit 1). An empty merged.jsonl needs no judged file: judge writes an
       empty one and prints JUDGMENT: ok nothing to judge; a merge with findings and no judged file is refused (exit 2)
-  verify --ledger <f> [--targeted-out <file>]
+  verify --ledger <f> [--targeted-out <file>] [--outside-voice-out <file>]
+      on a clean ledger prints OUTSIDE_VOICE_RECORD: {"status","provider","model","family"[,"native_family"][,"reason"]} for the last
+      collected outside voice, and --outside-voice-out writes it as JSON (a ledger with no outside voice leaves the file alone; one with an outside voice removes it first and writes it only when clean; gstack-ship-receipt write --outside-voice takes it; completed only for a recognized family beside a
+      different recognized native family, else unavailable with the reason); a dirty ledger prints OUTSIDE_VOICE_RECORD_WITHHELD
+      instead. A same-family outside read is OUTSIDE <reader> SAME_FAMILY, dirty
       BRIEF, OUTPUT and JUDGE rows from the ledger alone, then VERIFY: clean (exit 0), VERIFY: dirty (exit 1) or
       VERIFY: no brief records (exit 3: this run's ledger kept no prompts). A ledger with a targeted brief also prints
       TARGETED_RECORD: and --targeted-out writes it as the JSON gstack-ship-receipt write --review-targeted reads; under
@@ -529,7 +538,8 @@ function passStep(cmd: string): number {
     if (checked.reason !== 'cyber_policy_refused') { process.stdout.write(`RETRY: none reader=${r.reader} (not a cyber_policy refusal; recorded as unavailable coverage as before)\n`); return EXIT.ok; }
     let voices: { laneModel?: string | null; readers?: Record<string, { model_id?: string } | null> } = {};
     try { voices = JSON.parse(fs.readFileSync(path.join(m.out, 'voice-models.json'), 'utf8')); } catch { voices = {}; }
-    const taken = [voices.laneModel, voices.readers?.['adversarial-native']?.model_id].filter((id): id is string => typeof id === 'string' && id.includes('/')).map(id => id.split('/')[0]!.toLowerCase());
+    const native = Object.entries(voices.readers ?? {}).filter(([key]) => key.split('#')[0] === 'adversarial-native').map(([, v]) => v?.model_id);
+    const taken = [voices.laneModel, ...native].filter((id): id is string => typeof id === 'string' && id.includes('/')).map(id => id.split('/')[0]!.toLowerCase());
     const next = planCyberRetry(m, r, taken);
     writeManifest(file, m);
     process.stdout.write(`${gateOutcomeLine(`Outside voice ${r.reader}`, 'cyber_policy_refused', checked.detail)}\n${next
@@ -597,7 +607,8 @@ function program(): number {
 
 /**
  * The receipt's review_targeted record from the newest targeted dispatch: done only when its brief was sent verbatim, its output
- * collected, and it was rendered on a committed diff (uncommitted never proves what was read). `head` names the commit it read:
+ * collected, and it was rendered on a committed diff (uncommitted never proves what was read); verify also fails a sliced record
+ * whose SLICE row is not MATCH, since a dirty slice set never proves every file was read. `head` names the commit it read:
  * a later commit does not undo the read, and gstack-ship-receipt write binds the record only while that commit's product patch is
  * the receipt's (GST-986: Step 11 fixes after the read printed status=failed findings=0 for a completed reader).
  * R65's merged reader (an adversarial-native brief rendered with --classes) is a targeted dispatch too (design C7).
@@ -667,6 +678,14 @@ function main(): number {
     const unavailable = flag('--unavailable');
     if (unavailable !== undefined && !mayBeUnavailable(reader)) { process.stderr.write(`gstack-review-dispatch collect: --unavailable is for the outside voice only; ${reader}'s missing coverage leaves the review incomplete, never clean\n`); return EXIT.usage; }
     if (unavailable !== undefined && !unavailable.trim()) { process.stderr.write('gstack-review-dispatch collect: --unavailable needs a reason\n'); return EXIT.usage; }
+    const voiceFlags = ['--outside-model', '--outside-provider', '--native-model'].filter(f => flag(f) !== undefined);
+    if (voiceFlags.length && !mayBeUnavailable(reader)) { process.stderr.write(`gstack-review-dispatch collect: ${voiceFlags.join(', ')} record the outside voice's provenance; ${reader} is not the outside voice\n`); return EXIT.usage; }
+    const outside = mayBeUnavailable(reader) ? outsideProvenance({ model: flag('--outside-model'), provider: flag('--outside-provider'), nativeModel: flag('--native-model'), output }) : undefined;
+    const same = outside && unavailable === undefined ? sameFamily(outside) : undefined;
+    if (same) {
+      process.stdout.write(`COLLECT_SAME_FAMILY: reader=${reader} model=${outside!.model} family=${outside!.family} native=${outside!.native_model} (${same}: a same-family fallback is one voice, never outside coverage; nothing was merged. Rerun the outside voice on another family. When no other family can read it, record the missing second-model read by collecting a file that holds only the reason, not this reply (--unavailable refuses output that holds findings), with --unavailable '<reason>'; docs/troubleshooting.md#collect-same-family)\n`);
+      return EXIT.fail;
+    }
     const asked = readLedger(ledger).filter(e => e.event === 'rendered' && e.reader === reader).at(-1)?.verdict === 1;
     const held = () => parseReply(reader, output, true, asked).findings.length;
     if (unavailable !== undefined && held()) { process.stderr.write(`gstack-review-dispatch collect: ${reader}'s output holds findings; collect it without --unavailable so none is lost\n`); return EXIT.usage; }
@@ -674,14 +693,14 @@ function main(): number {
     const tree = unavailable === undefined && rendered && 'tree' in rendered ? checkReviewedTree(output, typeof rendered.tree === 'string' ? rendered.tree : null) : undefined;
     if (tree && !tree.ok && mayBeUnavailable(reader) && !held()) {
       const why = `reviewed another tree: reported ${tree.reported}, expected ${tree.expected}`;
-      const r = collect(ledger, reader, output, merged, path.resolve(outFile!), why);
+      const r = collect(ledger, reader, output, merged, path.resolve(outFile!), why, undefined, true, outside);
       process.stdout.write(`COLLECT_UNAVAILABLE: reader=${reader} sha256=${r.sha} reason=${JSON.stringify(why)} (missing outside coverage: unavailable, never clean)\n`);
       return EXIT.ok;
     }
     const mf = flag('--manifest');
     let plan: ReturnType<typeof readManifest> | undefined;
     try { plan = mf ? readManifest(mf) : undefined; } catch (e) { process.stderr.write(`gstack-review-dispatch collect: ${(e as Error).message}; native FIXABLE collects as CRITICAL\n`); }
-    const r = collect(ledger, reader, output, merged, path.resolve(outFile!), unavailable, tree, fixableRaises(plan && path.resolve(plan.ledger) === path.resolve(ledger) ? plan.plan_lines : undefined));
+    const r = collect(ledger, reader, output, merged, path.resolve(outFile!), unavailable, tree, fixableRaises(plan && path.resolve(plan.ledger) === path.resolve(ledger) ? plan.plan_lines : undefined), outside);
     if (tree && !tree.ok) {
       if (mf && plan) { markReader(plan, reader, 'failed', { output: outFile, error: `reviewed another tree: ${tree.reported}` }); writeManifest(mf, plan); }
       process.stdout.write(wrongTree(reader, tree));
@@ -715,12 +734,16 @@ function main(): number {
     return r.ok ? EXIT.ok : EXIT.fail;
   }
   if (cmd === 'verify') {
+    const outs = ['--targeted-out', '--outside-voice-out'].filter(f => flag(f)).map(f => path.resolve(flag(f)!));
+    if (outs.includes(path.resolve(ledger)) || new Set(outs).size < outs.length) { process.stderr.write('gstack-review-dispatch verify: --targeted-out and --outside-voice-out must name two files other than --ledger\n'); return EXIT.usage; }
     if (flag('--targeted-out')) fs.rmSync(flag('--targeted-out')!, { force: true });
     const v = verify(ledger);
     for (const r of v.rows) process.stdout.write(`${r.kind} ${r.reader} ${r.status} ${r.detail}\n`);
     for (const r of v.rows.filter(x => x.kind === 'FETCH' && x.status === 'VIOLATION')) process.stdout.write(`FETCH_VIOLATION: ${r.reader} ${r.detail} (a reader of that stage fetched; its replies are quarantined and the pass cannot certify until the stage reruns clean; docs/troubleshooting.md#fetch-violation)\n`);
     if (!v.briefs) { process.stdout.write('VERIFY: no brief records (this run\'s ledger kept no prompts; dispatched-vs-rendered cannot be checked)\n'); return EXIT.refused; }
-    const record = targetedRecord(ledger, v.rows);
+    const slices = verifySlices(readLedger(ledger), v.rows);
+    const found = targetedRecord(ledger, v.rows);
+    const record = found && slices.some(r => r.reader === found.raised_by && r.status !== 'MATCH') ? { ...found, status: 'failed' as const } : found;
     if (record) {
       process.stdout.write(`TARGETED_RECORD: classes=${record.classes.join(',')} status=${record.status} findings=${record.findings} brief=${record.brief_sha.slice(0, 12)} rules=${record.rules} read=${record.head?.slice(0, 12) ?? 'none'}\n`);
       if (flag('--targeted-out')) fs.writeFileSync(flag('--targeted-out')!, JSON.stringify(record) + '\n');
@@ -728,9 +751,13 @@ function main(): number {
     const sel = excludeRecord(ledger);
     if (sel && 'digest' in sel) process.stdout.write(`REVIEW_EXCLUDE_RECORD: digest=${sel.digest} (gstack-ship-receipt write --review-exclude ${sel.digest})\n`);
     if (sel && 'mixed' in sel) process.stdout.write(`REVIEW_EXCLUDE_RECORD: mixed digests=${sel.mixed.join(',')} (readers read different review_exclude_paths selections; rerun the review so every reader reads HEAD's)\n`);
-    const slices = verifySlices(readLedger(ledger), v.rows);
     for (const r of slices) process.stdout.write(`${r.kind} ${r.reader} ${r.status} ${r.detail}\n`);
     const clean = v.clean && !(sel && 'mixed' in sel) && slices.every(r => r.status === 'MATCH');
+    const recorded = outsideVoiceRecord(ledger);
+    const voice = recorded?.reason ? { ...recorded, reason: recorded.reason.replace(/(^|[\s(])(?:~|\/)[^\s,;)]*/g, '$1<checkout>') } : recorded;
+    if (voice) process.stdout.write(clean ? `OUTSIDE_VOICE_RECORD: ${JSON.stringify(voice)}\n` : 'OUTSIDE_VOICE_RECORD_WITHHELD: VERIFY is dirty, so the outside voice\'s record does not bind; fix the rows above and verify again (docs/troubleshooting.md#outside-voice-record-withheld)\n');
+    if (voice && flag('--outside-voice-out')) fs.rmSync(flag('--outside-voice-out')!, { force: true });
+    if (voice && clean && flag('--outside-voice-out')) fs.writeFileSync(flag('--outside-voice-out')!, JSON.stringify(voice) + '\n');
     if (v.verdicts.asked) process.stdout.write(`VERIFY_VERDICT: agree=${v.verdicts.agree} asked=${v.verdicts.asked} (informational: a disagreeing count already counts its blockers; docs/review-policy.md#verdict-line)\n`);
     process.stdout.write(`VERIFY: ${clean ? 'clean' : 'dirty'} briefs=${v.briefs} outputs=${v.rows.filter(r => r.kind === 'OUTPUT').length} voided=${v.voided}${v.unavailable ? ` unavailable=${v.unavailable}` : ''}\n`);
     return clean ? EXIT.ok : EXIT.fail;

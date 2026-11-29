@@ -209,6 +209,17 @@ nothing open at all, by its status, its findings file or an inline finding
 fingerprint, with or without its line, never closes by trailer, so no closure
 line puts its location in the PR body.
 
+A fix commit with no trailer closes its finding the same way (`cleared_by_review`,
+GSKI-1 #4) when that commit changed the finding's own line after every review-log
+row that holds the finding open (the `path:line:category` line does not map
+unchanged through it), and a later complete full review that read the whole PR
+(a pass 1 or the read-only final review, never a repeat round that read only its
+range) read it clean. This never closes a finding with no line in its fingerprint,
+a finding whose raising row has no commit, a gate or security finding, a commit
+that changed only other lines of the file, a change made only before the finding
+was raised, or one a later round left open, so a real blocker the lane never
+touched stays open. Write prints `REVIEW_CLEAR:` and the PR body says the fix had no trailer.
+
 <a id="one-grant-path"></a>
 **A ruling at the cap needs no grant.** The Captain rules a blocker a note with
 `gstack-approvals rule` ([ruled notes](ship-policy.md#ruled-notes)); a ruled
@@ -227,14 +238,14 @@ rows, `claim`) was removed in GST-3562 part 4.
 | none | full pass 1 on the whole diff |
 | a full pass with no edits | done |
 | a full pass (`--last full`) with no fix flag, when the PR has its own unreviewed runtime commits since `--range-base` | stop: `review_required_no_readers` (exit 3), not done; see [troubleshooting](troubleshooting.md#review-required-no-readers) |
-| a full pass that fixed a blocking finding, below the cap, on a diff below full depth with a fix range of at most 150 runtime lines | full pass on the range (never a scoped pass, GST-3562), with the Red Team and, when the range changes runtime lines, the native adversarial pass again |
+| a full pass that fixed a blocking finding, below the cap, on a diff below full depth with a fix range of at most 150 runtime lines | full pass on the range (never a scoped pass, GST-3562), with the Red Team and, when the range changes runtime lines, the native adversarial pass again and, on code or gate class, the outside voice (GST-4140) |
 | a full pass that fixed a blocking finding, below the cap (full depth, a larger range, or a range or depth it could not read) | full pass on the range |
 | a full pass whose fix touched a gate-class path, below the cap | full pass on the range |
 | a full pass that fixed only below-floor findings | full pass on the range (round 2; GST-3562 A plans no new fix-check) |
 | a light pass 1 whose below-floor fixes change no runtime lines | done |
 | round 2 that fixed anything, blocking or below the floor | one read-only full review of the final head, with no fix round (R51) |
 | round 2 on a light diff whose below-floor fixes change no runtime lines | done: notes in the PR body |
-| a fix after that read-only review | stop: the lane's Captain rules it a note (one `gstack-approvals rule --finding edit:<path>` per edited path, which finish then routes as `RULED_EDIT`: [ruled edits](ship-policy.md#ruled-edits)), or the fix goes to a new /gstack-ship run's read-only full review |
+| a fix after that read-only review | stop: the lane's Captain rules it a note (one `gstack-approvals rule --finding edit:<path>` per changed path, deletions included, which finish then routes as `RULED_EDIT`: [ruled edits](ship-policy.md#ruled-edits)), or the fix goes to a new /gstack-ship run's read-only full review |
 | a full pass that leaves a blocking finding open (fixed or not) | stop: name it for the owner |
 | a stop (any row above) on gate class before Step 11's voices ran | Step 11's voices (adversarial, outside, targeted), then ask again with `--adversarial-ran` |
 
@@ -260,7 +271,8 @@ as the depth counts them: `gstack-review-plan --range-base $PASS_HEAD` prints
 scoped pass ran: a full-effort Red Team that excludes nothing, the native
 adversarial pass again when the range changes runtime lines (even after Step 11
 ran it), every force-included specialist, the outside voice when published
-numbers changed, and Step 11's voices that have not run yet. The driver's
+numbers changed (and, on code or gate class, whenever the range changes runtime
+lines, GST-4140), and Step 11's voices that have not run yet. The driver's
 `--diff-base RANGE_BASE` sets every reader's base except the targeted reader's
 and, before Step 11 has run (no `--adversarial-ran`), the native adversarial's and
 the outside voice's, which keep the merge base and read the whole PR. The range holds only
@@ -551,11 +563,29 @@ counts and score, rate or speed claims (`NUMBERS: yes`). The claims' fingerprint
 (`fingerprint=`) is passed back as `--reviewed-numbers`; when a later fix changes a
 claim, only the outside voice reruns, on the numbers. It always reads the whole diff.
 
-**The adversarial and outside voices run once per invocation** (Step 11, on the
-final tree), as the last full-pass plan lists them; after they ran, decision 2
-passes `--adversarial-ran` so a repeat lists them no more. Later full passes rerun the
-specialists on the range only. Step 11.5 binds a planned skip through the Step 9
-record's `CURRENT` freshness instead of a native record.
+**The adversarial and outside voices run in Step 11** (on the final tree), as the
+last full-pass plan lists them; after they ran, decision 2 passes `--adversarial-ran`.
+What a later full pass lists then depends on the class (GST-4140), so a code or gate
+PR never ships with no second-model read of the code its fixes changed:
+
+- **Code or gate class at standard or full depth, pass 2 and later:** the outside
+  voice is listed again, because the fixes changed code it has not read. The native
+  adversarial is not, unless the pass reads the readers of a small fix range
+  (`rangeReaders`, a range with runtime lines). A fix range with no runtime lines
+  keeps the earlier outside read (`SKIP: outside-voice (run once per invocation: the
+  fix range changes no runtime lines)`), and changed published numbers still add it.
+- **Code or gate class, the read-only final review** (R51's one full review of the
+  whole PR diff at the final head): both voices are listed again.
+- **Docs or tests class, and light depth:** unchanged. The voices are not listed
+  again (`run once per invocation`); the outside voice reruns only when a published
+  number changes.
+
+Later full passes rerun the specialists on the range only. Step 11.5 binds a planned
+skip through the Step 9 record's `CURRENT` freshness instead of a native record.
+An outside voice from the lane's own model family is never outside coverage:
+`gstack-review-dispatch collect` refuses it and records the family of every
+outside read, and on a clean ledger `verify` prints `OUTSIDE_VOICE_RECORD:` for the receipt
+([ship-policy.md](ship-policy.md#the-ship-receipt)).
 
 **Effort.** The core checklist, the Red Team, the native adversarial pass and
 fix-checks run at `full` effort (the lane's reasoning); specialists run at
@@ -842,6 +872,11 @@ The checkout's own build output is not a fetch either: a new big native executab
 `FETCH_IGNORED: … reason=build-output`. A big file under an ignored directory or a
 glob, a non-executable at that path, or a path only an uncommitted `.gitignore`
 edit names still counts as a download.
+A copy of the runtime the sweep itself runs on (`process.execPath`, such as a test
+that copies its own `bun` into the temp dir) is not a fetch either: a new big file
+with exactly that binary's size and SHA-256 prints
+`FETCH_IGNORED: … reason=host-runtime`. A file named `bun` with any byte changed,
+added or removed, or a copy of any other binary, still counts as a download.
 A `Bun.spawn` child given no `env` keeps the temp dir its test process started
 with, so its fixtures land outside the marked root and still count.
 
@@ -862,7 +897,7 @@ puts in the receipt:
 | `review_loop.passes` | full review passes this ship ran (1 or 2; up to 3 under `review_scope: diff-plus-blocking` or `all`) |
 | `review_loop.blocking_found` | every blocker found (GST-951): the rows' blocking findings (classified, or an unclassified CRITICAL), plus each ledger CRITICAL (as collected or judged) that no row finding from the same reviewer at the same path:line accounts for (each row finding pairs with one per ledger), so an adversarial, outside-voice or not-yet-classified blocker counts and one whose newest classification is below the floor does not. An unreadable ledger, merged file or judged set, or a judged set changed since `judge`, is `REVIEW_SCOPE_LEDGER`, never a count |
 | `review_loop.unrecorded` | blockers found that no row gives a disposition (fixed, deferred, noted, skipped, a gate answer); absent when 0 |
-| `review_loop.open` | blockers a row still holds as `open` at its newest action, gate findings aside (GST-3075), each its ledger id or fingerprint (or `{ id, fingerprint }`); Step 11's `adversarial-review` row counts here like a pass's row but is never a pass or a round. Only a later row's action clears one, or a [trailer-carrying fix](#what-closes-a-finding) (`cleared_by_trailer`; a receipt written before fix-check grants were removed may still hold `cleared_by_grant`), and while any is left with no owner ruling, `gstack-ship-receipt write` refuses with [`RECEIPT_BLOCKER_OPEN`](troubleshooting.md#receipt-blocker-open); absent when 0 |
+| `review_loop.open` | blockers a row still holds as `open` at its newest action, gate findings aside (GST-3075), each its ledger id or fingerprint (or `{ id, fingerprint }`); Step 11's `adversarial-review` row counts here like a pass's row but is never a pass or a round. Only a later row's action clears one, or a [trailer-carrying fix](#what-closes-a-finding) (`cleared_by_trailer`), or a trailerless fix that changed the finding's own line (`cleared_by_review`), each read clean by a later full review (a receipt written before fix-check grants were removed may still hold `cleared_by_grant`), and while any is left with no owner ruling, `gstack-ship-receipt write` refuses with [`RECEIPT_BLOCKER_OPEN`](troubleshooting.md#receipt-blocker-open); absent when 0 |
 | `review_loop.unbound` | what could not bind (GST-1168), each printed as `REVIEW_SCOPE_UNBOUND: <what>: <why>`: a row with no start token and no readable time, a `pN` ledger with no review row of pass N (a fix-check ledger in a `pN` directory is not a pass ledger, GST-1775), a row finding's `ledger_id` no ledger collected, a `Review-Finding` trailer naming nothing; absent when 0 |
 | `review_loop.ledgers_read` | dispatch ledgers the count read; absent under `--no-ledger` |
 | `REVIEW_SCOPE_VOIDED:` (stderr, not a receipt field) | an abandoned pass (GBEV-3): a `pN` ledger never judged that no row names, replaced by a later `pM` ledger (M > N) that was judged or is named. Its findings are left out of every count above instead of counting as unbound and unrecorded. A fix-check ledger and the last pass are never voided |
@@ -1195,7 +1230,14 @@ ones, and the arm lost blockers. `bin/gstack-review-dispatch` closes both ends:
    as missing coverage (`COLLECT_UNAVAILABLE`); an empty reason or an output that holds findings is refused (exit 2), so a partial
    answer is collected normally and loses nothing. Verify prints its brief and output `UNAVAILABLE` and `unavailable=N` on the
    verdict line, and its coverage is logged `unavailable` in the review-log row; any other reader is refused (exit 2), because its
-   missing coverage leaves the review incomplete. A mismatched send re-sent
+   missing coverage leaves the review incomplete. Collect also records who read the outside voice (GST-4140): the model and
+   provider from `--outside-model` and `--outside-provider`, or else from the reply's closing `OUTSIDE_STATUS:` line, the lane's
+   model from `--native-model`, and each family from its model id. A read in the native model's family is `COLLECT_SAME_FAMILY`
+   (exit 1, nothing merged), and a ledger that holds one anyway prints an `OUTSIDE <reader> SAME_FAMILY` row and is dirty. A reply
+   whose closing line says `OUTSIDE_STATUS: unverified` still merges its findings but is recorded `unavailable`. On a
+   clean ledger verify prints `OUTSIDE_VOICE_RECORD:` (and `--outside-voice-out <file>` saves it as JSON) for
+   `gstack-ship-receipt write --outside-voice`
+   ([ship-policy.md](ship-policy.md#the-ship-receipt)), and `OUTSIDE_VOICE_RECORD_WITHHELD:` instead on a dirty one. A mismatched send re-sent
    byte-exact before anything was collected is void and counted (`voided=N` on the
    verdict line); one that produced an output stays `MISMATCH`. Then output hashes
    against the merged lines they produced, and each merged line against the finding collect
