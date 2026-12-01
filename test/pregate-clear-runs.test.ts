@@ -464,4 +464,140 @@ describe.skipIf(process.platform === 'win32')('clear --run: Actions runs as remo
     expect(r.status).toBe(EXIT.usage);
     expect(r.err).toContain('--run clears pregate.json/remote_gate only when the base branch\'s .gstack/pregate.json declares remote_gate_runs');
   }, 120_000);
+
+  // Value: protects=gbrain#10794, whose macos-validation.yml/macos-26 lane its dispatch run's gate skipped (GBRA-963); fails_when=that lane stays uncleared, the receipt stops saying the gate skipped its tests, or the same run clears the remote gate, a stamp-only predecessor, a mixed profile or an unopted profile
+  test('a platform lane clears from a dispatch run whose gate skipped every job of its profile, at the exact head only, and the remote gate never does (GBRA-963)', async () => {
+    const repo = fixture();
+    const gated = repo.git('rev-parse', 'HEAD');
+    const MAC = 'macOS 26 validation';
+    const PLATFORM = 'macos-validation.yml/macos-26';
+    const PROFILE: RunProfile = { workflow: 'macos-validation.yml', events: ['workflow_dispatch'], jobs: [MAC], artifact: 'macos-26-tree', os: 'macOS', skippable: { jobs: [MAC], gate: 'changes', scripts: ['scripts/ci-macos-scope.sh'], dispatch: true } };
+    const obligation = { lane: PLATFORM, platform: 'macos', workflow: 'macos-validation.yml', job: 'macos-26', tests: ['test/a.test.ts', 'test/b.test.ts'], receipt: null };
+    const at = (head: string, o: { profile?: RunProfile; jobs?: ApiJob[]; log?: string; gateRuns?: RunCheck['gateRuns'] } = {}): RunCheck => {
+      const c = check(repo, []);
+      const run = (id: number): ApiRun => {
+        if (id !== 300) throw new Error('HTTP 404');
+        return { id, run_attempt: 1, status: 'completed', conclusion: 'success', event: 'workflow_dispatch', head_sha: head, path: '.github/workflows/macos-validation.yml', created_at: '2026-10-29T10:00:00Z', updated_at: '2026-10-29T10:30:00Z', repository: { full_name: 'fx/fx' }, head_repository: { full_name: 'fx/fx' } };
+      };
+      return { ...c, profiles: { ...PROFILES, [PLATFORM]: o.profile ?? PROFILE }, ...(o.gateRuns ? { gateRuns: o.gateRuns } : {}), unchanged: () => null,
+        deps: { ...c.deps, run, runsForHead: (_wf, sha) => (sha === head ? [run(300)] : []), jobs: () => o.jobs ?? [{ id: 7, name: 'changes', conclusion: 'success' }, { name: MAC, conclusion: 'skipped' }], artifact: () => { throw new Error('no artifact named macos-26-tree'); }, jobLog: id => { if (id !== 7) throw new Error('HTTP 404'); return o.log ?? `2026-10-29T10:01:02.1000000Z GSTACK_SKIP ${MAC}`; } } };
+    };
+    const msg = (d: ReturnType<typeof clearDecision>) => ('refused' in d ? `${d.refused}: ${d.message}` : `cleared ${d.receipt}`);
+    const base = await pregateAt(repo);
+    const file: PregateFile = { ...base, requires_remote: [obligation] };
+    const url = 'https://github.com/fx/fx/actions/runs/300';
+    const d = clearDecision(file, PLATFORM, { runUrl: url, evidence: at(gated) }, repo.work);
+    if ('refused' in d) throw new Error(d.message);
+    expect(d).toEqual({ receipt: `run tree=${file.tree.slice(0, 12)} tests=0 gate_skipped=2 runs=300/1 profiles=${PLATFORM} heads=${gated.slice(0, 12)} verified=2026-10-29T12:00:00.000Z`, attested: false, substitution: undefined });
+    const cleared = clearObligation(structuredClone(file), PLATFORM, d.receipt, 'test');
+    expect(verifyPregate(repo.work, cleared, { tree: file.tree } as any)).toMatchObject({ ok: true });
+    const out = path.join(repo.work, '.gstack/tmp/pregate.json');
+    fs.mkdirSync(path.dirname(out), { recursive: true });
+    fs.writeFileSync(out, JSON.stringify(cleared));
+    const bound = runBin(repo, 'gstack-ship-receipt', ['write', '--pr', '7', '--base', 'main', '--version', '1.0.0', '--session-kind', 'interactive', '--pregate', out, '--json']);
+    expect([bound.status, bound.out.includes(d.receipt)]).toEqual([EXIT.ok, true]);
+
+    const gateFile: PregateFile = { ...base };
+    expect(msg(clearDecision(gateFile, LANE, { runs: ['300'], evidence: at(gated, { gateRuns: { profiles: [PLATFORM], inventory: 'true' } }) }, repo.work))).toContain('reason=no_verified_run');
+    const backend = { lane: 'test_backend/ubicloud', platform: 'remote', workflow: 'test_backend', job: 'ubicloud', tests: ['test/a.test.ts'], receipt: null };
+    const backendFile: PregateFile = { ...base, requires_remote: [backend] };
+    const backendCheck = at(gated);
+    expect(msg(clearDecision(backendFile, 'test_backend/ubicloud', { runUrl: url, evidence: { ...backendCheck, profiles: { ...backendCheck.profiles, 'test_backend/ubicloud': { ...PROFILE } } } }, repo.work))).toContain('reason=no_verified_run');
+    const linux = { ...obligation, platform: 'linux' };
+    expect(msg(clearDecision({ ...base, requires_remote: [linux] }, PLATFORM, { runUrl: url, evidence: at(gated) }, repo.work))).toContain('reason=no_verified_run');
+    const mixed = { ...PROFILE, jobs: ['full-suite', MAC] };
+    expect(msg(clearDecision(file, PLATFORM, { runUrl: url, evidence: at(gated, { profile: mixed, jobs: [{ id: 7, name: 'changes', conclusion: 'success' }, { name: 'full-suite', conclusion: 'success' }, { name: MAC, conclusion: 'skipped' }] }) }, repo.work))).toContain('reason=artifact_missing');
+    expect(msg(clearDecision(file, PLATFORM, { runUrl: url, evidence: at(gated, { profile: { ...PROFILE, skippable: { ...PROFILE.skippable!, dispatch: undefined } } }) }, repo.work))).toContain('reason=job_skipped');
+    expect(msg(clearDecision(file, PLATFORM, { runUrl: url, evidence: at(gated, { log: '2026-10-29T10:01:02.1000000Z macOS cells: skip' }) }, repo.work))).toContain('reason=job_skipped');
+    expect(msg(clearDecision(file, PLATFORM, { runUrl: url, evidence: at(gated, { jobs: [{ id: 7, name: 'changes', conclusion: 'failure' }, { name: MAC, conclusion: 'skipped' }] }) }, repo.work))).toContain('reason=job_skipped');
+
+    stamp(repo);
+    const stamped = await pregateAt(repo);
+    const later: PregateFile = { ...stamped, requires_remote: [obligation] };
+    expect(msg(clearDecision(later, PLATFORM, { runUrl: url, evidence: at(gated) }, repo.work))).toContain(`reason=gate_skipped_head_mismatch — run 300 attempt 1 skipped every job of ${PLATFORM} at head ${gated.slice(0, 12)}, not pregate.json's head ${later.head!.slice(0, 12)}`);
+  }, 120_000);
+
+  // Value: protects=multi-profile remote_gate_runs clears through repeated --run-url flags or a comma-joined --run-url value,
+  //   not only repeated --run; fails_when=bin/gstack-pregate keeps only the first --run-url or clearDecision refuses comma-joined
+  //   run URLs with "got 1", or an unprofiled lane silently drops a second --run-url; seam=bin/gstack-pregate cmdClear and lib/pregate/index.ts clearDecision
+  test('multi-profile remote_gate accepts repeated --run-url flags and comma-joined --run-url, while unprofiled lanes refuse multiple URLs', async () => {
+    const repo = fixture({ run_profiles: PROFILES, remote_gate_runs: GATE_RUNS });
+    const head = repo.git('rev-parse', 'HEAD');
+    const file = await pregateAt(repo);
+    const ev = check(repo, [
+      { id: 401, profile: 'test', head, files: ['test/a.test.ts', 'test/util.test.js'] },
+      { id: 402, profile: 'e2e', head, files: ['test/b.test.ts'] },
+    ]);
+    const u1 = 'https://github.com/fx/fx/actions/runs/401';
+    const u2 = 'https://github.com/fx/fx/actions/runs/402';
+
+    const repeated = clearDecision(file, LANE, { runUrls: [u1, u2], evidence: ev, allowRepoCommands: true }, repo.work);
+    if ('refused' in repeated) throw new Error(repeated.message);
+    expect(repeated.receipt).toContain('runs=401/1,402/1 profiles=test,e2e');
+
+    const comma = clearDecision(file, LANE, { runUrl: `${u1},${u2}`, evidence: ev, allowRepoCommands: true }, repo.work);
+    if ('refused' in comma) throw new Error(comma.message);
+    expect(comma.receipt).toContain('runs=401/1,402/1 profiles=test,e2e');
+
+    const dup = clearDecision(file, LANE, { runUrl: `${u1},${u1}`, evidence: ev, allowRepoCommands: true }, repo.work);
+    expect(dup).toMatchObject({ refused: 'usage', message: expect.stringContaining('needs a different run for each profile') });
+
+    const backend = { lane: 'test_backend/ubicloud', platform: 'remote', workflow: 'test_backend', job: 'ubicloud', tests: ['test/a.test.ts'], receipt: null };
+    const tooMany = clearDecision({ ...file, requires_remote: [backend] }, 'test_backend/ubicloud', { runUrls: [u1, u2] }, repo.work);
+    expect(tooMany).toMatchObject({ refused: 'usage', message: expect.stringContaining('accepts one --run-url') });
+    const tooManyComma = clearDecision({ ...file, requires_remote: [backend] }, 'test_backend/ubicloud', { runUrl: `${u1},${u2}` }, repo.work);
+    expect(tooManyComma).toMatchObject({ refused: 'usage', message: expect.stringContaining('accepts one --run-url') });
+    for (const qUrl of [`${u1}?labels=macos,arm64`, `${u1}?labels=macos,123`]) {
+      const qRes = clearDecision({ ...file, requires_remote: [backend] }, 'test_backend/ubicloud', { runUrl: qUrl }, repo.work);
+      expect(qRes).toEqual({ receipt: `attested:${qUrl}`, attested: true });
+    }
+
+    // CLI path: repeated --run-url and comma-joined --run-url must both reach clearByRuns with 2 refs (not "got 1").
+    if (process.platform === 'win32') return;
+    const pregatePath = path.join(repo.work, '.gstack/tmp/pregate.json');
+    fs.mkdirSync(path.dirname(pregatePath), { recursive: true });
+    fs.writeFileSync(pregatePath, JSON.stringify(file));
+    repo.git('remote', 'set-url', 'origin', 'https://github.com/fx/fx.git');
+    const fakeBin = path.join(repo.root, 'fake-gh');
+    fs.mkdirSync(fakeBin, { recursive: true });
+    const tree = repo.git('rev-parse', `${head}^{tree}`);
+    const treeFile = (id: number, files: string[]) => {
+      const f = path.join(repo.root, `tree-${id}.json`);
+      fs.writeFileSync(f, JSON.stringify({ run_id: id, run_attempt: 1, event: 'workflow_dispatch', sha: head, tree, files, tests: 5 }));
+      return f;
+    };
+    const t401 = treeFile(401, ['test/a.test.ts', 'test/util.test.js']);
+    const t402 = treeFile(402, ['test/b.test.ts']);
+    const ghScript = `#!/bin/sh
+if [ "$1" = "run" ] && [ "$2" = "download" ]; then
+  id="$3"; dir=""
+  while [ $# -gt 0 ]; do if [ "$1" = "-D" ] || [ "$1" = "--dir" ]; then dir="$2"; shift 2; else shift; fi; done
+  mkdir -p "$dir"
+  if [ "$id" = "401" ]; then cp "${t401}" "$dir/tree.json"; exit 0; fi
+  if [ "$id" = "402" ]; then cp "${t402}" "$dir/tree.json"; exit 0; fi
+fi
+if [ "$1" = "api" ]; then
+  case "$*" in
+    *"/actions/runs/401/"*"/jobs"*) echo '{"name":"full-suite","conclusion":"success"}'; exit 0 ;;
+    *"/actions/runs/402/"*"/jobs"*) echo '{"name":"e2e-full-suite","conclusion":"success"}'; exit 0 ;;
+    *"/actions/runs/401/artifacts"*) echo '{"id":1,"name":"full-suite-tree","size_in_bytes":100,"expired":false}'; exit 0 ;;
+    *"/actions/runs/402/artifacts"*) echo '{"id":2,"name":"e2e-full-suite-tree","size_in_bytes":100,"expired":false}'; exit 0 ;;
+    *"/actions/runs/401"*) echo '{"id":401,"run_attempt":1,"status":"completed","conclusion":"success","event":"workflow_dispatch","head_sha":"${head}","path":".github/workflows/test.yml","created_at":"${new Date().toISOString()}","updated_at":"${new Date().toISOString()}","repository":{"full_name":"fx/fx"},"head_repository":{"full_name":"fx/fx"}}'; exit 0 ;;
+    *"/actions/runs/402"*) echo '{"id":402,"run_attempt":1,"status":"completed","conclusion":"success","event":"workflow_dispatch","head_sha":"${head}","path":".github/workflows/e2e.yml","created_at":"${new Date().toISOString()}","updated_at":"${new Date().toISOString()}","repository":{"full_name":"fx/fx"},"head_repository":{"full_name":"fx/fx"}}'; exit 0 ;;
+    *"/actions/workflows/"*"/runs"*) exit 0 ;;
+  esac
+fi
+exit 1
+`;
+    const ghPath = path.join(fakeBin, 'gh');
+    fs.writeFileSync(ghPath, ghScript, { mode: 0o755 });
+    const env = { PATH: `${fakeBin}:${process.env.PATH}` };
+
+    const cliRepeated = runBin(repo, 'gstack-pregate', ['clear', '--remote', LANE, '--run-url', u1, '--run-url', u2, '--allow-repo-commands'], env);
+    expect([cliRepeated.status, cliRepeated.out, cliRepeated.err]).toEqual([EXIT.ok, expect.stringContaining('runs=401/1,402/1 profiles=test,e2e'), '']);
+
+    fs.writeFileSync(pregatePath, JSON.stringify(file));
+    const cliComma = runBin(repo, 'gstack-pregate', ['clear', '--remote', LANE, '--run-url', `${u1},${u2}`, '--allow-repo-commands'], env);
+    expect([cliComma.status, cliComma.out, cliComma.err]).toEqual([EXIT.ok, expect.stringContaining('runs=401/1,402/1 profiles=test,e2e'), '']);
+  }, 120_000);
 });
