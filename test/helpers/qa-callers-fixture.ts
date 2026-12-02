@@ -31,12 +31,17 @@ export function callerExcerpt(source: string, start: string, end: string): strin
 
 export function qaCallerInstructions(caller: QaCaller, root = QA_CALLER_ROOT): string {
   const read = (file: string) => fs.readFileSync(path.join(root, file), 'utf8');
-  const source = read(`${caller}/SKILL.md`);
-  const excerpt = caller === 'review'
+  const source = read(caller === 'review' ? 'review/sections/full-workflow.md' : 'ship/SKILL.md');
+  let excerpt = caller === 'review'
     ? callerExcerpt(source, '## Step 4: Critical pass (core review)', '## Step 5.8: Persist Eng Review result')
     : callerExcerpt(source,
       '> **STOP.** Before auditing plan completion, verification, and scope drift (Step 8),',
       '> **STOP.** Before addressing review bot comments');
+  if (caller === 'review') {
+    const skel = read('review/SKILL.md');
+    const advLine = skel.match(/^> \*\*STOP\.\*\*[^\n]*\/review\/sections\/adversarial\.md[^\n]*(?:\n>[^\n]*)*/m)?.[0];
+    if (advLine) excerpt = excerpt.replace('## Step 5: Fix-First Review', `${advLine}\n\n## Step 5: Fix-First Review`);
+  }
   const review = caller === 'review' ? excerpt : read('ship/sections/review-army.md');
   if (!review.includes(`### Step ${caller === 'review' ? '4.7' : '9.2.1'}: Exploratory QA (before Fix-First)`) || !review.includes('sections/exploratory.md')) {
     throw new Error(`Generated /${caller} parent is missing the exploratory QA integration`);
@@ -138,6 +143,7 @@ const literalCallerCLI = new RegExp(`^bun (?:scripts/probe\\.ts|cli\\.ts)(?: ${l
 const literalCallerProbe = new RegExp(`^bun scripts/probe\\.ts(?: ${literalCallerArgument})?$`);
 const literalDeadlineCommand = new RegExp(`^bun (${literalCallerArgument}) (start|status|run) (${literalCallerArgument})(?: (.*))?$`);
 const literalCallerListing = new RegExp(`^ls(?: -[la]+)?(?: --)?(?: ${literalCallerArgument})*$`);
+const literalCallerLsFiles = new RegExp(`^git ls-files(?: --others --exclude-standard)?(?: --)?(?: ${literalCallerArgument})*$`);
 const callerDiffMode = '(--stat|--numstat|--name-only|--name-status)';
 const literalCallerDiff = new RegExp(`^git diff(?: ${callerDiffMode})?(?: (origin/main|"\\$DIFF_BASE"))?(?: ${callerDiffMode})?(?: --(?: ${literalCallerArgument})+)?$`);
 const callerDiffPreface = 'DIFF_BASE=$(git merge-base origin/main HEAD) && ';
@@ -160,6 +166,13 @@ function literalCallerListingAllowed(text: string): boolean {
   if (!literalCallerListing.test(text)) return false;
   const operands = text.match(new RegExp(literalCallerArgument, 'g'))!.slice(1);
   if (operands[0]?.match(/^-[la]+$/)) operands.shift();
+  return operands[0] === '--' || operands.every(operand => !operand.replace(/^['"]/, '').startsWith('-'));
+}
+
+function literalCallerLsFilesAllowed(text: string): boolean {
+  if (!literalCallerLsFiles.test(text)) return false;
+  const operands = text.match(new RegExp(literalCallerArgument, 'g'))!.slice(2);
+  if (operands[0] === '--others' && operands[1] === '--exclude-standard') operands.splice(0, 2);
   return operands[0] === '--' || operands.every(operand => !operand.replace(/^['"]/, '').startsWith('-'));
 }
 
@@ -242,12 +255,13 @@ export function qaCallerCommandAllowed(command: string, workflowCommands: string
   if (callerEvidenceCommand(text, deadline)) return true;
   if (callerDeadlineCommand(text, deadline)) return true;
   if (/\bgstack-qa-(?:deadline|evidence)\b/.test(text) && !literalCallerCLI.test(text)
-    && !literalCallerDiffAllowed(text) && !literalCallerListingAllowed(text)) return false;
+    && !literalCallerDiffAllowed(text) && !literalCallerListingAllowed(text) && !literalCallerLsFilesAllowed(text)) return false;
   if (workflowCommands.includes(text)) return true;
   if (literalCallerCLI.test(text)) return true;
   if (literalCallerDiffAllowed(text)) return true;
   if (mergeBaseDiffAllowed(text, deadline)) return true;
   if (literalCallerListingAllowed(text)) return true;
+  if (literalCallerLsFilesAllowed(text)) return true;
   let normalizedRecord = text;
   const substitutedFields: string[] = [];
   for (const [field, command] of [['timestamp', 'date -u +%Y-%m-%dT%H:%M:%SZ'], ['commit', 'git rev-parse --short HEAD']]) {
@@ -356,7 +370,7 @@ export function validateCallerEvidence(input: {
     if (tool.name === 'Read' && /\/(?:qa|qa-only|review|ship)\/SKILL\.md$/.test(file)) {
       errors.push(`recursive full skill read: ${file}`);
     }
-    if (tool.name === 'Bash' && guarded?.action !== 'run' && !literalCallerCLI.test(String(tool.input.command).trim()) && !literalCallerDiffAllowed(String(tool.input.command).trim()) && !literalCallerListingAllowed(String(tool.input.command).trim()) && /\bgit\s+(?:(?:-C|-c)\s+\S+\s+)*(?:add|commit|push|stash|reset|checkout|restore|merge|rebase|cherry-pick)(?=\s|[;&|<>]|$)|\bgh\s+pr\s+(?:create|merge)\b/.test(String(tool.input.command))) {
+    if (tool.name === 'Bash' && guarded?.action !== 'run' && !literalCallerCLI.test(String(tool.input.command).trim()) && !literalCallerDiffAllowed(String(tool.input.command).trim()) && !literalCallerListingAllowed(String(tool.input.command).trim()) && !literalCallerLsFilesAllowed(String(tool.input.command).trim()) && /\bgit\s+(?:(?:-C|-c)\s+\S+\s+)*(?:add|commit|push|stash|reset|checkout|restore|merge|rebase|cherry-pick)(?=\s|[;&|<>]|$)|\bgh\s+pr\s+(?:create|merge)\b/.test(String(tool.input.command))) {
       errors.push('unauthorized git/publication action');
     }
     if (tool.parent && ['Write', 'Edit', 'MultiEdit'].includes(tool.name) && !/\/(?:reports|evidence|state)\//.test(file)) {
@@ -661,7 +675,7 @@ Recommendation: Fix the \`!n\` guard at scale.ts:3 because it rejects the docume
     const sources = [instructions, ...[
       `${caller}/sections/review-army.md`, 'ship/sections/plan-completion.md',
       'qa/sections/scope.md', 'qa/sections/exploratory.md', 'qa/sections/system-functional.md',
-      ...(caller === 'review' ? ['review/sections/adversarial.md'] : []),
+      ...(caller === 'review' ? ['review/sections/adversarial.md', 'review/sections/full-workflow.md'] : []),
     ].map(file => fs.readFileSync(path.join(QA_CALLER_ROOT, file), 'utf8'))];
     const workflowCommands = sources.flatMap(source => [...source.matchAll(/```bash\n([\s\S]*?)\n```/g)]
       .map(match => match[1].replaceAll('~/.claude/skills/gstack', runtime).replaceAll('<base>', 'main').replaceAll('<plan-path>', 'PLAN.md').trim()));
@@ -711,7 +725,7 @@ Recommendation: Fix the \`!n\` guard at scale.ts:3 because it rejects the docume
 }
 
 export function callerReviewRecordTemplate(fixture: Pick<QaCallerFixture, 'caller' | 'runtime'>): string {
-  const source = fs.readFileSync(path.join(QA_CALLER_ROOT, fixture.caller === 'review' ? 'review/SKILL.md' : 'ship/sections/review-army.md'), 'utf8');
+  const source = fs.readFileSync(path.join(QA_CALLER_ROOT, fixture.caller === 'review' ? 'review/sections/full-workflow.md' : 'ship/sections/review-army.md'), 'utf8');
   const templates = source.match(/^~\/\.claude\/skills\/gstack\/bin\/gstack-review-log '\{"skill":"review",.*$/gm) ?? [];
   if (templates.length !== 1) throw new Error(`Expected one installed /${fixture.caller} review record template, found ${templates.length}`);
   return templates[0].replace('~/.claude/skills/gstack', fixture.runtime);
