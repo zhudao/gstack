@@ -2,7 +2,7 @@
 name: gstack
 preamble-tier: 1
 version: 1.2.0
-description: "Picks the gstack skill that fits a request: planning, review, QA, shipping, docs, security or design. Use for: gstack, which gstack skill, route this with gstack. (gstack)"
+description: "Picks the right gstack skill: planning, review, QA, shipping, docs, security or design. Use for: gstack, which gstack skill, route this with gstack. (gstack)"
 allowed-tools:
   - Bash
   - Read
@@ -147,6 +147,7 @@ Generic “second opinion”, “outside review”, or “cross-model review” 
 - User asks to find, stop or rotate runaway agent threads, or for a token sweep → invoke `/runaway-stopper`
 - User asks what gstack has learned, "show learnings" → invoke `/learn`
 - User asks to tune question sensitivity, "stop asking me that" → invoke `/plan-tune`
+- User asks to mock external APIs, test webhooks, or build local service fakes → invoke `/digital-twin`
 - User asks for code quality dashboard, "health check" → invoke `/health`
 - Voice trigger "auto plan", "automatic review" → invoke `/autoplan`
 - Voice trigger "speed test", "check performance" → invoke `/benchmark`
