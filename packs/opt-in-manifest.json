@@ -67,11 +67,12 @@
     },
     "ops": {
       "description": "Operational telemetry, retros, benchmarks, context save/restore, crew coordination, and cloud runners.",
-      "count": 11,
+      "count": 12,
       "skills": [
         "benchmark",
         "benchmark-models",
         "captain",
+        "ci-audit",
         "context-restore",
         "context-save",
         "eval-plan",
@@ -162,6 +163,14 @@
       "template_path": "captain/SKILL.md.tmpl"
     },
     {
+      "name": "ci-audit",
+      "dir": "ci-audit",
+      "pack": "ops",
+      "description": "Audit GitHub Actions workflows, runner spend, cache reuse, concurrency, and VM defaults. Use for: ci audit, audit github actions, ci cost audit. (gstack)",
+      "path": "ci-audit/SKILL.md",
+      "template_path": "ci-audit/SKILL.md.tmpl"
+    },
+    {
       "name": "claude-code",
       "dir": "claude-code",
       "pack": "dev-tools",
@@ -181,7 +190,7 @@
       "name": "context-restore",
       "dir": "context-restore",
       "pack": "ops",
-      "description": "Restore working context saved earlier by /context-save. Use for: resume where i left off, restore context, where was i. (gstack)",
+      "description": "Restore working context from /context-save. Use for: resume where i left off, restore context, where was i. (gstack)",
       "path": "context-restore/SKILL.md",
       "template_path": "context-restore/SKILL.md.tmpl"
     },
@@ -525,7 +534,7 @@
       "name": "ubicloud",
       "dir": "ubicloud",
       "pack": "ops",
-      "description": "Run a heavy suite, build or eval on an ephemeral 16-vCPU Ubicloud VM with reaper and watchdog. Use for: run on ubicloud, ubicloud vm, remote test run. (gstack)",
+      "description": "Run a suite, build or eval on an ephemeral 4-vCPU Ubicloud VM with reaper and watchdog. Use for: run on ubicloud, ubicloud vm, remote test run. (gstack)",
       "path": "ubicloud/SKILL.md",
       "template_path": "ubicloud/SKILL.md.tmpl"
     },
