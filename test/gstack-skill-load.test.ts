@@ -243,6 +243,338 @@ describe.skipIf(process.platform === 'win32')('bin/gstack-skill-load', () => {
       expect(invalid.stdout).not.toContain('SECRET_DATA');
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });
+
+  test('preamble preserves multiple distinct tier hashes per session (A -> B -> A dedups 2nd A) and caps marker at 64 valid hashes', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gstack-skill-load-multi-'));
+    const stateRoot = path.join(root, 'state');
+    try {
+      const bin = path.join(root, 'bin');
+      fs.mkdirSync(bin, { recursive: true });
+      fs.copyFileSync(LOADER, path.join(bin, 'gstack-skill-load'));
+      fs.copyFileSync(path.join(ROOT, 'bin', 'gstack-state-root.sh'), path.join(bin, 'gstack-state-root.sh'));
+      fs.copyFileSync(path.join(ROOT, 'bin', 'gstack-harness-pid.sh'), path.join(bin, 'gstack-harness-pid.sh'));
+      fs.chmodSync(path.join(bin, 'gstack-skill-load'), 0o755);
+
+      const pA = path.join(root, 'review', 'sections', 'preamble.md');
+      const pB = path.join(root, 'ship', 'sections', 'preamble.md');
+      fs.mkdirSync(path.dirname(pA), { recursive: true });
+      fs.mkdirSync(path.dirname(pB), { recursive: true });
+      const bodyA = '<!-- AUTO-GENERATED -->\n# gstack shared preamble aaaaaaaaaaaa\n\n## Tier 2\n';
+      const bodyB = '<!-- AUTO-GENERATED -->\n# gstack shared preamble bbbbbbbbbbbb\n\n## Tier 4\n';
+      fs.writeFileSync(pA, bodyA);
+      fs.writeFileSync(pB, bodyB);
+      const hashA = createHash('sha256').update(bodyA).digest('hex');
+      const hashB = createHash('sha256').update(bodyB).digest('hex');
+      const env = { GSTACK_STATE_ROOT: stateRoot, CLAUDE_SESSION_ID: 'multi-tier-sess' };
+
+      // Load A -> full, Load B -> full, Load A again -> DEDUP HIT, Load B again -> DEDUP HIT
+      expect(load(bin, ['preamble', pA], env)).toEqual({ status: 0, stdout: bodyA, stderr: '' });
+      expect(load(bin, ['preamble', pB], env)).toEqual({ status: 0, stdout: bodyB, stderr: '' });
+      expect(load(bin, ['preamble', pA], env)).toEqual({
+        status: 0,
+        stdout: `<!-- preamble already loaded in this session (${hashA.slice(0, 12)}); if not in your context, Read ${pA} -->\n`,
+        stderr: '',
+      });
+      expect(load(bin, ['preamble', pB], env)).toEqual({
+        status: 0,
+        stdout: `<!-- preamble already loaded in this session (${hashB.slice(0, 12)}); if not in your context, Read ${pB} -->\n`,
+        stderr: '',
+      });
+
+      const cacheDir = path.join(stateRoot, 'preamble-seen');
+      const markers = fs.readdirSync(cacheDir).filter(f => f.endsWith('.sha256'));
+      expect(markers).toHaveLength(1);
+      const markerPath = path.join(cacheDir, markers[0]!);
+      expect(fs.statSync(markerPath).mode & 0o777).toBe(0o600);
+      expect(fs.readFileSync(markerPath, 'utf-8').trim().split('\n')).toEqual([hashA, hashB]);
+
+      // Corrupt lines are stripped and the marker caps cleanly at 64 unique 64-hex hashes
+      const seedHashes = Array.from({ length: 64 }, (_, i) =>
+        createHash('sha256').update(`seed-${i}`).digest('hex'),
+      );
+      fs.writeFileSync(markerPath, `not-a-sha\n${seedHashes.join('\n')}\n../evil\n`);
+      expect(load(bin, ['preamble', '--force', pA], env)).toEqual({ status: 0, stdout: bodyA, stderr: '' });
+      const capped = fs.readFileSync(markerPath, 'utf-8').trim().split('\n');
+      expect(capped).toHaveLength(64);
+      expect(capped[0]).toBe(seedHashes[1]); // oldest evicted
+      expect(capped[63]).toBe(hashA); // newest appended
+      expect(capped.every(l => /^[0-9a-f]{64}$/.test(l))).toBe(true);
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+  test('preamble falls back to harness PID + start time when session env vars are absent, without colliding across processes or PID reuse', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gstack-skill-load-harness-'));
+    const stateRoot = path.join(root, 'state');
+    try {
+      const bin = path.join(root, 'bin');
+      fs.mkdirSync(bin, { recursive: true });
+      fs.copyFileSync(LOADER, path.join(bin, 'gstack-skill-load'));
+      fs.copyFileSync(path.join(ROOT, 'bin', 'gstack-state-root.sh'), path.join(bin, 'gstack-state-root.sh'));
+      fs.copyFileSync(path.join(ROOT, 'bin', 'gstack-harness-pid.sh'), path.join(bin, 'gstack-harness-pid.sh'));
+      fs.chmodSync(path.join(bin, 'gstack-skill-load'), 0o755);
+
+      const p1 = path.join(root, 'review', 'sections', 'preamble.md');
+      const p2 = path.join(root, 'learn', 'sections', 'preamble.md');
+      fs.mkdirSync(path.dirname(p1), { recursive: true });
+      fs.mkdirSync(path.dirname(p2), { recursive: true });
+      const body = '<!-- AUTO-GENERATED -->\n# gstack shared preamble cccccccccccc\n\n## Rules\n';
+      fs.writeFileSync(p1, body);
+      fs.writeFileSync(p2, body);
+      const hash = createHash('sha256').update(body).digest('hex');
+      const short = hash.slice(0, 12);
+
+      const realPs = fs.existsSync('/bin/ps') ? '/bin/ps' : '/usr/bin/ps';
+      fs.writeFileSync(
+        path.join(bin, 'ps'),
+        `#!/usr/bin/env bash
+if [ "$1" = "-o" ] && [ "$2" = "comm=" ] && [ "$3" = "-p" ]; then
+  actual=$("${realPs}" -o comm= -p "$4" 2>/dev/null | head -1)
+  case "$actual" in
+    bash|sh|zsh|dash|ksh|mksh|ash|fish|busybox) printf '%s\\n' "$actual" ;;
+    *) printf 'claude\\n' ;;
+  esac
+  exit 0
+fi
+exec "${realPs}" "$@"
+`,
+        { mode: 0o755 },
+      );
+
+      const cleanEnv: Record<string, string | undefined> = {
+        ...process.env,
+        GSTACK_STATE_ROOT: stateRoot,
+        PATH: `${bin}:${process.env.PATH || ''}`,
+      };
+      for (const k of SESSION_ENV_KEYS) delete cleanEnv[k];
+      const loaderPath = path.join(bin, 'gstack-skill-load');
+
+      // Spawn a single harness parent process making two env-var-free preamble calls -> 2nd hits dedup
+      const runHarnessChild = () => {
+        const script = `
+          const { spawnSync } = require("node:child_process");
+          const r1 = spawnSync("bash", [${JSON.stringify(loaderPath)}, "preamble", ${JSON.stringify(p1)}], { encoding: "utf8", timeout: 10000 });
+          const r2 = spawnSync("bash", [${JSON.stringify(loaderPath)}, "preamble", ${JSON.stringify(p2)}], { encoding: "utf8", timeout: 10000 });
+          const rForce = spawnSync("bash", [${JSON.stringify(loaderPath)}, "preamble", "--force", ${JSON.stringify(p2)}], { encoding: "utf8", timeout: 10000 });
+          const rNoDedup = spawnSync("bash", [${JSON.stringify(loaderPath)}, "preamble", ${JSON.stringify(p2)}], { encoding: "utf8", timeout: 10000, env: { ...process.env, GSTACK_PREAMBLE_NO_DEDUP: "1" } });
+          console.log(JSON.stringify({ pid: process.pid, r1: r1.stdout, r2: r2.stdout, rForce: rForce.stdout, rNoDedup: rNoDedup.stdout }));
+        `;
+        const res = spawnSync(process.execPath, ['-e', script], { encoding: 'utf-8', timeout: 20_000, env: cleanEnv });
+        expect(res.status, res.stderr).toBe(0);
+        return JSON.parse(res.stdout) as { pid: number; r1: string; r2: string; rForce: string; rNoDedup: string };
+      };
+
+      const sessionA = runHarnessChild();
+      expect(sessionA.r1).toBe(body);
+      expect(sessionA.r2).toBe(`<!-- preamble already loaded in this session (${short}); if not in your context, Read ${p2} -->\n`);
+      expect(sessionA.rForce).toBe(body);
+      expect(sessionA.rNoDedup).toBe(body);
+
+      // A separate parent process (different PID / start time) MUST NOT hit session A's dedup marker
+      const sessionB = runHarnessChild();
+      expect(sessionB.r1).toBe(body);
+      expect(sessionB.r2).toBe(`<!-- preamble already loaded in this session (${short}); if not in your context, Read ${p2} -->\n`);
+
+      const cacheDir = path.join(stateRoot, 'preamble-seen');
+      const markers = fs.readdirSync(cacheDir).filter(f => f.endsWith('.sha256'));
+      expect(markers).toHaveLength(2);
+
+      // Simulated PID reuse: pre-seeding a marker for this process's PID with a DIFFERENT start time must NOT match
+      const staleSid = createHash('sha256').update(`harness:${process.pid}:DIFFERENT_START_TIME`).digest('hex').slice(0, 24);
+      fs.writeFileSync(path.join(cacheDir, `${staleSid}.sha256`), `${hash}\n`, { mode: 0o600 });
+      const freshState = path.join(root, 'state-reuse');
+      fs.mkdirSync(path.join(freshState, 'preamble-seen'), { recursive: true });
+      fs.writeFileSync(path.join(freshState, 'preamble-seen', `${staleSid}.sha256`), `${hash}\n`, { mode: 0o600 });
+      const reuseEnv = { GSTACK_STATE_ROOT: freshState, PATH: `${bin}:${process.env.PATH || ''}` };
+      expect(load(bin, ['preamble', p1], reuseEnv)).toEqual({ status: 0, stdout: body, stderr: '' });
+      // Second call from the same test process now hits its real harness:<pid>:<real-start> marker
+      expect(load(bin, ['preamble', p2], reuseEnv)).toEqual({
+        status: 0,
+        stdout: `<!-- preamble already loaded in this session (${short}); if not in your context, Read ${p2} -->\n`,
+        stderr: '',
+      });
+
+      // Fallback is rejected when harness PID is 1, empty, unreadable, a shared harness, or any process not in the known single-session allowlist (e.g. pwsh, tcsh, bash, bun, tmux, Cursor Helper)
+      for (const [label, stubBody, fakePsComm] of [
+        ['pid 1', 'gstack_harness_pid() { echo 1; }\ngstack_shared_harness() { return 1; }', null],
+        ['empty pid', 'gstack_harness_pid() { echo ""; }\ngstack_shared_harness() { return 1; }', null],
+        ['unreadable start time', 'gstack_harness_pid() { echo 999999999; }\ngstack_shared_harness() { return 1; }', null],
+        ['shared harness', 'gstack_harness_pid() { echo "$1"; }\ngstack_shared_harness() { return 0; }', null],
+        ['tmux server', 'gstack_harness_pid() { echo "$1"; }\ngstack_shared_harness() { return 1; }', 'tmux: server'],
+        ['ide host cursor', 'gstack_harness_pid() { echo "$1"; }\ngstack_shared_harness() { return 1; }', 'Cursor Helper'],
+        ['bare shell fallback', 'gstack_harness_pid() { echo "$1"; }\ngstack_shared_harness() { return 1; }', 'bash'],
+        ['unrecognized shell pwsh', 'gstack_harness_pid() { echo "$1"; }\ngstack_shared_harness() { return 1; }', 'pwsh'],
+        ['unrecognized shell tcsh', 'gstack_harness_pid() { echo "$1"; }\ngstack_shared_harness() { return 1; }', 'tcsh'],
+        ['unrecognized runtime bun', 'gstack_harness_pid() { echo "$1"; }\ngstack_shared_harness() { return 1; }', 'bun'],
+      ] as const) {
+        const isoBin = path.join(root, `bin-${label.replace(/\s+/g, '-')}`);
+        const isoState = path.join(root, `state-${label.replace(/\s+/g, '-')}`);
+        fs.mkdirSync(isoBin, { recursive: true });
+        fs.copyFileSync(LOADER, path.join(isoBin, 'gstack-skill-load'));
+        fs.copyFileSync(path.join(ROOT, 'bin', 'gstack-state-root.sh'), path.join(isoBin, 'gstack-state-root.sh'));
+        fs.writeFileSync(path.join(isoBin, 'gstack-harness-pid.sh'), `${stubBody}\n`);
+        fs.chmodSync(path.join(isoBin, 'gstack-skill-load'), 0o755);
+
+        const isoEnv: Record<string, string> = { GSTACK_STATE_ROOT: isoState };
+        if (fakePsComm) {
+          fs.writeFileSync(path.join(isoBin, 'ps'), `#!/usr/bin/env bash\necho ${JSON.stringify(fakePsComm)}\n`, { mode: 0o755 });
+          isoEnv.PATH = `${isoBin}:${process.env.PATH || ''}`;
+        }
+        expect(load(isoBin, ['preamble', p1], isoEnv), `${label} #1`).toEqual({ status: 0, stdout: body, stderr: '' });
+        expect(load(isoBin, ['preamble', p1], isoEnv), `${label} #2`).toEqual({ status: 0, stdout: body, stderr: '' });
+      }
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+  test('preamble falls back to private per-EUID TMPDIR cache when primary preamble-seen dir is a symlink, non-dir, or unwritable (container restart recovery)', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gstack-skill-load-fallback-'));
+    try {
+      const bin = path.join(root, 'bin');
+      fs.mkdirSync(bin, { recursive: true });
+      fs.copyFileSync(LOADER, path.join(bin, 'gstack-skill-load'));
+      fs.copyFileSync(path.join(ROOT, 'bin', 'gstack-state-root.sh'), path.join(bin, 'gstack-state-root.sh'));
+      fs.copyFileSync(path.join(ROOT, 'bin', 'gstack-harness-pid.sh'), path.join(bin, 'gstack-harness-pid.sh'));
+      fs.chmodSync(path.join(bin, 'gstack-skill-load'), 0o755);
+
+      const p1 = path.join(root, 'review', 'sections', 'preamble.md');
+      const p2 = path.join(root, 'learn', 'sections', 'preamble.md');
+      fs.mkdirSync(path.dirname(p1), { recursive: true });
+      fs.mkdirSync(path.dirname(p2), { recursive: true });
+      const body = '<!-- AUTO-GENERATED -->\n# gstack shared preamble dddddddddddd\n\n## Fallback\n';
+      fs.writeFileSync(p1, body);
+      fs.writeFileSync(p2, body);
+      const short = createHash('sha256').update(body).digest('hex').slice(0, 12);
+      const euid = typeof process.geteuid === 'function' ? process.geteuid() : 0;
+
+      // Case 1: primary preamble-seen is a symlink (must NOT follow symlink; falls back to private TMPDIR cache)
+      const symTarget = path.join(root, 'sym-target');
+      const symState = path.join(root, 'state-sym');
+      const symTmp = path.join(root, 'tmp-sym');
+      fs.mkdirSync(symTarget, { recursive: true });
+      fs.mkdirSync(symState, { recursive: true });
+      fs.mkdirSync(symTmp, { recursive: true });
+      fs.symlinkSync(symTarget, path.join(symState, 'preamble-seen'));
+      const symEnv = { GSTACK_STATE_ROOT: symState, TMPDIR: symTmp, CLAUDE_SESSION_ID: 'sess-sym' };
+      expect(load(bin, ['preamble', p1], symEnv)).toEqual({ status: 0, stdout: body, stderr: '' });
+      expect(load(bin, ['preamble', p2], symEnv)).toEqual({
+        status: 0,
+        stdout: `<!-- preamble already loaded in this session (${short}); if not in your context, Read ${p2} -->\n`,
+        stderr: '',
+      });
+      expect(fs.readdirSync(symTarget)).toEqual([]);
+      const symFallback = path.join(symTmp, `gstack-preamble-seen-${euid}`);
+      expect(fs.statSync(symFallback).mode & 0o777).toBe(0o700);
+      expect(fs.readdirSync(symFallback).filter(f => f.endsWith('.sha256'))).toHaveLength(1);
+
+      // Case 2: primary preamble-seen is a regular file (falls back cleanly to private TMPDIR cache)
+      const fileState = path.join(root, 'state-file');
+      const fileTmp = path.join(root, 'tmp-file');
+      fs.mkdirSync(fileState, { recursive: true });
+      fs.mkdirSync(fileTmp, { recursive: true });
+      fs.writeFileSync(path.join(fileState, 'preamble-seen'), 'not-a-dir');
+      const fileEnv = { GSTACK_STATE_ROOT: fileState, TMPDIR: fileTmp, CLAUDE_SESSION_ID: 'sess-file' };
+      expect(load(bin, ['preamble', p1], fileEnv)).toEqual({ status: 0, stdout: body, stderr: '' });
+      expect(load(bin, ['preamble', p2], fileEnv)).toEqual({
+        status: 0,
+        stdout: `<!-- preamble already loaded in this session (${short}); if not in your context, Read ${p2} -->\n`,
+        stderr: '',
+      });
+      expect(fs.readdirSync(path.join(fileTmp, `gstack-preamble-seen-${euid}`)).filter(f => f.endsWith('.sha256'))).toHaveLength(1);
+
+      // Case 3: simulated container restart where ticket 1 created preamble-seen/ and ticket 2 sees it as unwritable (0500, non-root)
+      if (euid !== 0) {
+        const roState = path.join(root, 'state-ro');
+        const roTmp = path.join(root, 'tmp-ro');
+        fs.mkdirSync(roTmp, { recursive: true });
+        // Ticket 1 writes marker normally
+        expect(load(bin, ['preamble', p1], { GSTACK_STATE_ROOT: roState, TMPDIR: roTmp, CLAUDE_SESSION_ID: 'ticket-1' })).toEqual({ status: 0, stdout: body, stderr: '' });
+        expect(load(bin, ['preamble', p2], { GSTACK_STATE_ROOT: roState, TMPDIR: roTmp, CLAUDE_SESSION_ID: 'ticket-1' })).toEqual({
+          status: 0,
+          stdout: `<!-- preamble already loaded in this session (${short}); if not in your context, Read ${p2} -->\n`,
+          stderr: '',
+        });
+        const primaryDir = path.join(roState, 'preamble-seen');
+        expect(fs.readdirSync(primaryDir).filter(f => f.endsWith('.sha256'))).toHaveLength(1);
+        // Simulate ticket 2 container restart where primary dir is no longer writable by ticket 2's process
+        fs.chmodSync(primaryDir, 0o500);
+        try {
+          const t2Env = { GSTACK_STATE_ROOT: roState, TMPDIR: roTmp, CLAUDE_SESSION_ID: 'ticket-2' };
+          expect(load(bin, ['preamble', p1], t2Env)).toEqual({ status: 0, stdout: body, stderr: '' });
+          expect(load(bin, ['preamble', p2], t2Env)).toEqual({
+            status: 0,
+            stdout: `<!-- preamble already loaded in this session (${short}); if not in your context, Read ${p2} -->\n`,
+            stderr: '',
+          });
+          // Primary dir untouched (still 1 marker from ticket 1); fallback holds ticket 2's marker
+          expect(fs.readdirSync(primaryDir).filter(f => f.endsWith('.sha256'))).toHaveLength(1);
+          const roFallback = path.join(roTmp, `gstack-preamble-seen-${euid}`);
+          expect(fs.readdirSync(roFallback).filter(f => f.endsWith('.sha256'))).toHaveLength(1);
+        } finally {
+          fs.chmodSync(primaryDir, 0o700);
+        }
+      }
+
+      // Case 3b: group/world-writable (0777) or non-searchable (0600) primary dir is rejected and falls back to strict 0700 TMPDIR cache; world-writable fallback is also refused
+      if (euid !== 0) {
+        for (const [label, mode] of [['world-writable', 0o777], ['no-search-bit', 0o600]] as const) {
+          const badState = path.join(root, `state-${label}`);
+          const badTmp = path.join(root, `tmp-${label}`);
+          fs.mkdirSync(path.join(badState, 'preamble-seen'), { recursive: true });
+          fs.mkdirSync(badTmp, { recursive: true });
+          fs.chmodSync(path.join(badState, 'preamble-seen'), mode);
+          try {
+            const badEnv = { GSTACK_STATE_ROOT: badState, TMPDIR: badTmp, CLAUDE_SESSION_ID: `sess-${label}` };
+            expect(load(bin, ['preamble', p1], badEnv), `${label} #1`).toEqual({ status: 0, stdout: body, stderr: '' });
+            expect(load(bin, ['preamble', p2], badEnv), `${label} #2`).toEqual({
+              status: 0,
+              stdout: `<!-- preamble already loaded in this session (${short}); if not in your context, Read ${p2} -->\n`,
+              stderr: '',
+            });
+            const fbDir = path.join(badTmp, `gstack-preamble-seen-${euid}`);
+            expect(fs.statSync(fbDir).mode & 0o777, label).toBe(0o700);
+            expect(fs.readdirSync(fbDir).filter(f => f.endsWith('.sha256')), label).toHaveLength(1);
+          } finally {
+            fs.chmodSync(path.join(badState, 'preamble-seen'), 0o700);
+          }
+        }
+        // Pre-existing 0755 or 0777 shared TMPDIR fallback is rejected (dedup safely degrades to full cat)
+        const sharedState = path.join(root, 'state-shared-fb');
+        const sharedTmp = path.join(root, 'tmp-shared-fb');
+        fs.mkdirSync(sharedState, { recursive: true });
+        fs.writeFileSync(path.join(sharedState, 'preamble-seen'), 'not-a-dir');
+        const badFb = path.join(sharedTmp, `gstack-preamble-seen-${euid}`);
+        fs.mkdirSync(badFb, { recursive: true });
+        fs.chmodSync(badFb, 0o755);
+        const sharedEnv = { GSTACK_STATE_ROOT: sharedState, TMPDIR: sharedTmp, CLAUDE_SESSION_ID: 'sess-shared-fb' };
+        expect(load(bin, ['preamble', p1], sharedEnv)).toEqual({ status: 0, stdout: body, stderr: '' });
+        expect(load(bin, ['preamble', p2], sharedEnv)).toEqual({ status: 0, stdout: body, stderr: '' });
+        expect(fs.readdirSync(badFb)).toEqual([]);
+      }
+
+      // Case 4: when ps is unavailable on Linux, gstack_harness_pid walks past bash via /proc/<pid>/stat and _is_known_single_session_harness falls back to /proc/<pid>/comm without weakening allowlist checks
+      if (process.platform === 'linux') {
+        const noPsBin = path.join(root, 'bin-no-ps');
+        const noPsState = path.join(root, 'state-no-ps');
+        fs.mkdirSync(noPsBin, { recursive: true });
+        fs.copyFileSync(LOADER, path.join(noPsBin, 'gstack-skill-load'));
+        fs.copyFileSync(path.join(ROOT, 'bin', 'gstack-state-root.sh'), path.join(noPsBin, 'gstack-state-root.sh'));
+        fs.copyFileSync(path.join(ROOT, 'bin', 'gstack-harness-pid.sh'), path.join(noPsBin, 'gstack-harness-pid.sh'));
+        // Verify gstack_harness_pid walks past a bash -c wrapper via /proc when ps fails
+        const walkRes = spawnSync(
+          'bash',
+          ['-c', `PATH=${JSON.stringify(noPsBin)}:"$PATH" bash -c '. ${JSON.stringify(path.join(noPsBin, 'gstack-harness-pid.sh'))}; gstack_harness_pid "$PPID"'`],
+          { encoding: 'utf-8', timeout: 10_000 },
+        );
+        expect(walkRes.status).toBe(0);
+        expect(walkRes.stdout.trim()).toBe(String(process.pid));
+        fs.writeFileSync(path.join(noPsBin, 'ps'), '#!/usr/bin/env bash\nexit 127\n', { mode: 0o755 });
+        fs.chmodSync(path.join(noPsBin, 'gstack-skill-load'), 0o755);
+        // Under bun test runner, /proc/<ppid>/comm is bun/bash (not in allowlist), so it MUST still reject fallback cleanly
+        const noPsEnv = { GSTACK_STATE_ROOT: noPsState, PATH: `${noPsBin}:${process.env.PATH || ''}` };
+        expect(load(noPsBin, ['preamble', p1], noPsEnv)).toEqual({ status: 0, stdout: body, stderr: '' });
+        expect(load(noPsBin, ['preamble', p1], noPsEnv)).toEqual({ status: 0, stdout: body, stderr: '' });
+      }
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
 });
 
 describe('addLoadGrant', () => {
