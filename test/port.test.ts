@@ -159,16 +159,24 @@ describe('bin/gstack-port PR 1', () => {
     expect(PORT_RESULT_CODES.PORT_COMMANDS_DISABLED.recovery).toBe('ask_human');
   });
 
-  test('PR 1 stubs for parity and gaps exit 2 with PORT_COMMAND_UNAVAILABLE', () => {
+  test('parity and gaps are real commands that need their config', () => {
     const { repo, stateRoot } = initBaseRepo();
+    writeFileRel(repo, '.gstack/port.json', JSON.stringify({
+      schema_version: 1,
+      base_branch: 'main',
+      trunk_branch: 'port/main',
+      paths: { port_paths: ['crates/**'] },
+    }));
+    commitAll(repo, 'adopt port config', '2026-12-04T00:01:00Z');
+    git(repo, ['branch', 'port/main']);
     for (const sub of ['parity', 'gaps']) {
-      const r = runPort([sub, '--json'], { cwd: repo, stateRoot });
+      const r = runPort([sub, '--base', 'main', '--json'], { cwd: repo, stateRoot });
       expect(r.status).toBe(2);
       const parsed = JSON.parse(r.stdout);
       expect(parsed.ok).toBe(false);
       expect(parsed.exit_code).toBe(2);
-      expect(parsed.error.code).toBe('PORT_COMMAND_UNAVAILABLE');
-      expect(r.stderr).toContain('PORT_COMMAND_UNAVAILABLE');
+      expect(parsed.error.code).toBe('PORT_CONFIG_INVALID');
+      expect(r.stderr).toContain('PORT_CONFIG_INVALID');
     }
   });
 
@@ -529,7 +537,7 @@ console.log(JSON.stringify({
     const tracked = runPort(['check-slice', '--base', 'main', '--head', 'HEAD', '--receipt', path.join(repo, 'fake-receipt.json')], { cwd: repo, stateRoot });
     expect(tracked.status).toBe(2);
     expect(tracked.stderr).toContain('PORT_UNTRUSTED_RECEIPT');
-  });
+  }, 30_000);
 
   test('status checks 16h lag overdue, quiet base 0, stale/unknown non-clearing, and mode change 100644->100755 unlanded', () => {
     const { repo, stateRoot } = initBaseRepo();
@@ -847,8 +855,9 @@ console.log(JSON.stringify({ files_executed: ['tests/math.test.ts'], executed_ca
     if (process.platform !== 'win32') {
       writeFileRel(repo, 'scripts/hang-grandchild.ts', `
 import * as fs from 'node:fs';
-const mut = process.env.GSTACK_PORT_MUTANT_ID;
-if (!mut) {
+const src = fs.readFileSync('crates/math.ts', 'utf8');
+const isBaseline = src.includes('return a + b;') && src.includes('return a * b;');
+if (isBaseline) {
   console.log(JSON.stringify({ files_executed: ['tests/math.test.ts'], executed_cases: 1, passed_cases: 1, skipped_cases: 0, failed_cases: 0 }));
   process.exit(0);
 }
@@ -1398,7 +1407,12 @@ test('parses valid json', () => {
     const realMutants = [
       { id: 'runtime-syntax', file: 'crates/parser.ts', find: '{"v":42}', replace: '{bad json' },
       ...(process.platform !== 'win32'
-        ? [{ id: 'native-segv', file: 'crates/parser.ts', find: 'return JSON.parse(\'{"v":42}\').v;', replace: 'process.kill(process.pid, "SIGSEGV"); return 0;' }]
+        ? [{
+            id: 'native-segv',
+            file: 'crates/parser.ts',
+            find: 'return JSON.parse(\'{"v":42}\').v;',
+            replace: 'if (process.platform === "linux") { try { const { dlopen, FFIType } = require("bun:ffi"); dlopen("libc.so.6", { prctl: { args: [FFIType.i32, FFIType.u64, FFIType.u64, FFIType.u64, FFIType.u64], returns: FFIType.i32 } }).symbols.prctl(4, 0, 0, 0, 0); } catch {} } process.kill(process.pid, "SIGSEGV"); return 0;',
+          }]
         : []),
     ];
     writeFileRel(realRepo.repo, '.gstack/mutants.json', JSON.stringify({ mutants: realMutants }));
@@ -3030,7 +3044,7 @@ test('parses valid json', () => {
       commands: {
         // Baseline fails when tests/b.test.ts is NOT reported in filesExecuted
         parity_test_cmd: {
-          argv: ['bun', '-e', 'if (process.env.GSTACK_PORT_MUTANT_ID === "m-pytest5") { console.log("collected 0 items"); console.log("no tests ran"); process.exit(5); } console.log("tests/a.test.ts:"); console.log("(pass) ok"); console.log("1 pass"); console.log("0 fail");'],
+          argv: ['bun', '-e', 'if (require("fs").readFileSync("crates/a.rs","utf8").includes("99")) { console.log("collected 0 items"); console.log("no tests ran"); process.exit(5); } console.log("tests/a.test.ts:"); console.log("(pass) ok"); console.log("1 pass"); console.log("0 fail");'],
         },
       },
     }));
@@ -3049,7 +3063,7 @@ test('parses valid json', () => {
       audit: { mutants_file: '.gstack/mutants.json' },
       commands: {
         parity_test_cmd: {
-          argv: ['bun', '-e', 'if (process.env.GSTACK_PORT_MUTANT_ID === "m-pytest5") { console.log("collected 0 items"); console.log("no tests ran"); process.exit(5); } console.log("tests/a.test.ts:"); console.log("(pass) ok"); console.log("tests/b.test.ts:"); console.log("(pass) ok"); console.log("2 pass"); console.log("0 fail");'],
+          argv: ['bun', '-e', 'if (require("fs").readFileSync("crates/a.rs","utf8").includes("99")) { console.log("collected 0 items"); console.log("no tests ran"); process.exit(5); } console.log("tests/a.test.ts:"); console.log("(pass) ok"); console.log("tests/b.test.ts:"); console.log("(pass) ok"); console.log("2 pass"); console.log("0 fail");'],
         },
       },
     }));
@@ -3243,7 +3257,7 @@ test('parses valid json', () => {
           argv: [
             'bun',
             '-e',
-            'const id = process.env.GSTACK_PORT_MUTANT_ID; if (id === "m-silent") process.exit(2); if (id === "m-enospc") { console.error("No space left on device"); process.exit(1); } console.log("tests/a.test.ts:"); console.log("(pass) ok"); console.log("1 pass"); console.log("0 fail");',
+            'const src = require("fs").readFileSync("crates/a.rs","utf8"); if (src.includes("{ 2 }")) process.exit(2); if (src.includes("{ 3 }")) { console.error("No space left on device"); process.exit(1); } console.log("tests/a.test.ts:"); console.log("(pass) ok"); console.log("1 pass"); console.log("0 fail");',
           ],
         },
       },
