@@ -39,6 +39,7 @@ export function codexDecision(careful: CarefulResult, kind: string): CodexOutput
 }
 
 async function main(): Promise<void> {
+  process.env.GSTACK_HOOK_HOST = 'codex';
   const chunks: Buffer[] = [];
   for await (const chunk of process.stdin) chunks.push(chunk as Buffer);
   const bytes = Buffer.concat(chunks);
@@ -53,9 +54,15 @@ async function main(): Promise<void> {
   }
   const kind = careful.decision.hookSpecificOutput?.permissionDecision === 'ask' ? (await import('../../claude/hooks/spawn-bin')).sessionKind(2000) : '';
   const out = codexDecision(careful, kind);
-  if (out) process.stdout.write(JSON.stringify(out) + '\n');
+  if (out) await new Promise<void>((resolve) => { process.stdout.write(JSON.stringify(out) + '\n', () => resolve()); });
 }
 
 if (import.meta.main) {
-  main().catch(() => {}).finally(() => process.exit(0));
+  try {
+    await main();
+  } catch {
+    // fail open
+  } finally {
+    process.exit(0);
+  }
 }

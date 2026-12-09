@@ -16,7 +16,15 @@ announcement. Dispatching a reviewer never completes its step.
 - Zero-LLM baseline: for any LLM step, answer "What does a deterministic (zero-LLM)
   baseline get, and what measured delta justifies LLM latency and tokens?" with evidence
   or a test plan (else note "no LLM step"); a missing answer is a finding.
-- Alternatives: pick highest completeness (P1). If tied, pick simplest (P5).
+- **Plain-prose thesis first:** Before filling structured review sections or tables,
+  write a 3–5 sentence plain-English thesis (problem, core mechanism in one concept,
+  moving parts added, and what existing part can be deleted or absorbed). If the prose
+  is muddy, sharpen the design before continuing.
+- **Subtract & justify moving parts:** Ask what can be deleted, merged, or left out
+  first. For every new moving part (service, store, state machine, abstraction, or
+  config flag), state in one line what simpler alternative was rejected and why; an
+  unjustified moving part is a finding.
+- Alternatives: pick highest completeness (P1). If tied, pick simplest (P3/P5).
   If top 2 are close → mark TASTE DECISION.
 - Scope expansion: in blast radius + <1d CC → approve (P2). Outside → defer to TODOS.md (P3).
   Duplicates → reject (P4). Borderline (3-5 files) → mark TASTE DECISION.
@@ -96,7 +104,7 @@ IMPORTANT: Do NOT read or execute any SKILL.md files or paths containing skills/
   No compliments. Just the strategic blind spots.
   File: <CEO_INPUT>
 
-Write the **complete prompt and context**, including actual plan/spec/source, to a private file. Substitute its shell-quoted path for `<prepared-prompt-file>`; never interpolate user text into shell source. Request severity (Critical, High, Medium or Low) per finding, a Recommendation: <action> because <reason> line, and `VERDICT: CLEAN` or `VERDICT: FINDINGS` as the last line.
+Write the **complete prompt and context**, including actual plan/spec/source, to a private file. Substitute its shell-quoted path for `<prepared-prompt-file>`; never interpolate user text into shell source. Request Critical/High/Medium/Low per finding, a Recommendation: <action> because <reason> line above `VERDICT`, and `VERDICT: CLEAN` or `VERDICT: FINDINGS` as the last line.
 
 ```bash
 # GSTACK_ACTIVE_HOST names the harness, never the model.
