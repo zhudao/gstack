@@ -9,14 +9,17 @@ import {
   readRegularFileBounded,
 } from '../safe-report-root';
 import { spawnSync } from '../spawn-sync';
+import { SETUP_STEP_PATTERN_MAX_LENGTH, compileSetupStepPattern } from './speed-steps';
 import {
   CI_AUDIT_SCHEMA_VERSION,
   CiAuditError,
   DEFAULT_THRESHOLDS,
+  STARTER_DEFAULT_THRESHOLDS,
   VALID_CHECK_IDS,
   type BillingAlertAttestation,
   type CheckId,
   type CiAuditConfig,
+  type CiAuditSpeedConfig,
   type CiAuditThresholds,
   type ExpiredWaiverNote,
   type Finding,
@@ -34,6 +37,7 @@ const ALLOWED_TOP_KEYS = new Set([
   'rates',
   'reuse_jobs',
   'thresholds',
+  'speed',
   'billing_alert',
   'waivers',
 ]);
@@ -54,9 +58,17 @@ const ALLOWED_THRESHOLD_KEYS = new Set([
   'failed_waste_max_pct',
   'github_standard_concurrency_limit',
   'vm_age_max_hours',
+  'long_pole_unsharded_p50_s',
+  'shard_skew_max',
+  'shard_skew_min_tail_s',
+  'min_speed_samples',
+  'cache_overhead_min_s',
+  'cache_save_pr_max_s',
+  'queue_wait_p95_max_s',
 ]);
 
-const FLOAT_THRESHOLD_KEYS = new Set(['rate_multiplier_max', 'redundant_pr_dispatch_max']);
+const FLOAT_THRESHOLD_KEYS = new Set(['rate_multiplier_max', 'redundant_pr_dispatch_max', 'shard_skew_max']);
+const ALLOWED_SPEED_KEYS = new Set(['ignore_workflows', 'setup_step_patterns', 'shard_groups']);
 const PCT_THRESHOLD_KEYS = new Set([
   'reuse_hit_rate_min_pct',
   'cache_quota_max_pct',
@@ -102,6 +114,51 @@ function validateThresholds(raw: unknown): CiAuditThresholds {
       }
     }
     out[k as keyof CiAuditThresholds] = v;
+  }
+  return out;
+}
+
+function validateSpeedConfig(raw: unknown): CiAuditSpeedConfig {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    invalid('speed must be an object');
+  }
+  const obj = raw as Record<string, unknown>;
+  for (const k of Object.keys(obj)) {
+    if (!ALLOWED_SPEED_KEYS.has(k)) invalid(`unknown speed key: ${k}`);
+  }
+  const out: CiAuditSpeedConfig = {};
+  if (obj.ignore_workflows !== undefined) {
+    if (!Array.isArray(obj.ignore_workflows) || obj.ignore_workflows.some((x) => typeof x !== 'string' || !x.trim())) {
+      invalid('speed.ignore_workflows must be an array of non-empty strings');
+    }
+    out.ignore_workflows = (obj.ignore_workflows as string[]).map((s) => s.trim());
+  }
+  if (obj.setup_step_patterns !== undefined) {
+    if (!Array.isArray(obj.setup_step_patterns) || obj.setup_step_patterns.some((x) => typeof x !== 'string' || !x.trim())) {
+      invalid('speed.setup_step_patterns must be an array of non-empty strings');
+    }
+    const patterns = (obj.setup_step_patterns as string[]).map((s) => s.trim());
+    for (const pat of patterns) {
+      if (pat.length > SETUP_STEP_PATTERN_MAX_LENGTH) invalid(`speed.setup_step_patterns entries must be <= ${SETUP_STEP_PATTERN_MAX_LENGTH} chars`);
+      if (!compileSetupStepPattern(pat)) {
+        invalid(`speed.setup_step_patterns entries are literal step names with optional ^ and $ anchors and * wildcards, not regular expressions (remove \\ ( ) [ ] { } + ? | and write * instead of .*): ${pat}`);
+      }
+    }
+    out.setup_step_patterns = patterns;
+  }
+  if (obj.shard_groups !== undefined) {
+    if (!obj.shard_groups || typeof obj.shard_groups !== 'object' || Array.isArray(obj.shard_groups)) {
+      invalid('speed.shard_groups must be an object mapping group names to string arrays');
+    }
+    const groups: Record<string, string[]> = {};
+    for (const [gName, gMembers] of Object.entries(obj.shard_groups as Record<string, unknown>)) {
+      if (!gName.trim()) invalid('speed.shard_groups keys must be non-empty');
+      if (!Array.isArray(gMembers) || gMembers.length === 0 || gMembers.some((m) => typeof m !== 'string' || !m.trim())) {
+        invalid(`speed.shard_groups["${gName}"] must be a non-empty array of strings`);
+      }
+      groups[gName.trim()] = (gMembers as string[]).map((m) => m.trim());
+    }
+    out.shard_groups = groups;
   }
   return out;
 }
@@ -214,6 +271,7 @@ export function parseCiAuditConfigJson(rawText: string, sourceLabel: string): Ci
     config.reuse_jobs = (obj.reuse_jobs as string[]).map((s) => s.trim());
   }
   if (obj.thresholds !== undefined) config.thresholds = validateThresholds(obj.thresholds);
+  if (obj.speed !== undefined) config.speed = validateSpeedConfig(obj.speed);
   if (obj.billing_alert !== undefined) config.billing_alert = validateBillingAlert(obj.billing_alert);
   if (obj.waivers !== undefined) config.waivers = validateWaivers(obj.waivers);
   return config;
@@ -338,6 +396,23 @@ export function loadBaseRefConfig(
   };
 }
 
+const SCOPED_FINGERPRINT_RE = /^(CI-[0-9]+[a-z]?):([^/:]+\/[^/:]+):(.+)$/;
+
+export interface ApplyWaiversOptions {
+  /**
+   * Repository slug (`owner/name`) that owns legacy unscoped waivers when
+   * matching repo-scoped findings in multi-repo runs:
+   * - `string`: unscoped fallback applies only to findings scoped to that repo
+   *   (case-insensitive), preventing cross-repo waiver bleed and slot theft.
+   * - `null`: disable unscoped fallback (e.g. explicit fleet `--config` or no
+   *   matching checkout); repo-scoped findings require repo-scoped waivers.
+   * - `undefined`: backward-compatible single-repo fallback when all repo-scoped
+   *   findings belong to at most one repo; disabled automatically when findings
+   *   span multiple repos.
+   */
+  unscopedWaiverRepo?: string | null;
+}
+
 /**
  * Apply config waivers to open findings. Expired waivers ALWAYS restore
  * the finding's original severity and emit a separate expiry note.
@@ -347,6 +422,7 @@ export function applyWaivers(
   config: CiAuditConfig | null,
   todayIsoDate: string,
   noWaivers = false,
+  opts: ApplyWaiversOptions = {},
 ): { active: Finding[]; waived: Finding[]; expired: ExpiredWaiverNote[] } {
   if (noWaivers || !config?.waivers?.length) {
     return { active: findings, waived: [], expired: [] };
@@ -358,13 +434,55 @@ export function applyWaivers(
     remainingByFp.set(w.fingerprint, list);
   }
 
+  let allowedUnscopedRepo: string | null | undefined;
+  if (opts.unscopedWaiverRepo !== undefined) {
+    const trimmed = typeof opts.unscopedWaiverRepo === 'string' ? opts.unscopedWaiverRepo.trim().toLowerCase() : '';
+    allowedUnscopedRepo = trimmed ? trimmed : null;
+  } else {
+    const scopedRepos = new Set<string>();
+    for (const f of findings) {
+      const m = f.fingerprint.match(SCOPED_FINGERPRINT_RE);
+      if (m) scopedRepos.add(m[2]!.toLowerCase());
+    }
+    allowedUnscopedRepo = scopedRepos.size <= 1 ? undefined : null;
+  }
+
   const active: Finding[] = [];
   const waived: Finding[] = [];
   const expired: ExpiredWaiverNote[] = [];
 
   for (const finding of findings) {
-    const pool = remainingByFp.get(finding.fingerprint);
-    const matchIdx = pool ? pool.findIndex((w) => !w.check || w.check === finding.id) : -1;
+    let pool = remainingByFp.get(finding.fingerprint);
+    let matchIdx = pool ? pool.findIndex((w) => !w.check || w.check === finding.id) : -1;
+    // Backward-compatible fallback strictly for fingerprints newly repo-scoped in multi-repo fleet mode
+    // (static-suite checks + CI-13/CI-14), scoped to the single repo that owns the unscoped waiver config.
+    // Keep exact matching for runtime checks (CI-02/03a/03b/07 and runtime CI-04/05/06) that always carried
+    // owner/repo, and never let one repo's unscoped waiver silence or steal a slot from another fleet repo.
+    if (matchIdx < 0 && allowedUnscopedRepo !== null) {
+      const mScoped = finding.fingerprint.match(SCOPED_FINGERPRINT_RE);
+      if (mScoped) {
+        const checkId = mScoped[1]!;
+        const findingRepo = mScoped[2]!.toLowerCase();
+        const rest = mScoped[3]!;
+        const repoAllowsUnscoped = allowedUnscopedRepo === undefined || findingRepo === allowedUnscopedRepo;
+        const newlyScopedStaticOrSpeed =
+          checkId === 'CI-01' || checkId === 'CI-03c' || checkId === 'CI-08'
+          || checkId === 'CI-09' || checkId === 'CI-09a' || checkId === 'CI-09b' || checkId === 'CI-09c'
+          || checkId === 'CI-10' || checkId === 'CI-11' || checkId === 'CI-12'
+          || checkId === 'CI-13' || checkId === 'CI-14'
+          || ((checkId === 'CI-04' || checkId === 'CI-05') && rest.includes(':jobs.') && !rest.endsWith(':runtime'))
+          || (checkId === 'CI-06' && (rest.endsWith(':workflow') || rest.endsWith(':workflow:push')));
+        if (repoAllowsUnscoped && newlyScopedStaticOrSpeed) {
+          const unscoped = `${checkId}:${rest}`;
+          const fallbackPool = remainingByFp.get(unscoped);
+          const fbIdx = fallbackPool ? fallbackPool.findIndex((w) => !w.check || w.check === finding.id) : -1;
+          if (fbIdx >= 0) {
+            pool = fallbackPool;
+            matchIdx = fbIdx;
+          }
+        }
+      }
+    }
     if (matchIdx < 0) {
       active.push(finding);
       continue;
@@ -433,11 +551,12 @@ export function initConfigFile(repoRoot: string, opts: { force?: boolean } = {})
       `.gstack/ci-audit.json already exists (pass --force to overwrite)`,
     );
   }
+  // Keep starter init-config forward-compatible with CI templates pinned to older GSTACK_REF tags.
   const starter: CiAuditConfig = {
     schema_version: 1,
     repo_visibility: 'unknown',
     reuse_jobs: ['reuse'],
-    thresholds: { ...DEFAULT_THRESHOLDS },
+    thresholds: { ...STARTER_DEFAULT_THRESHOLDS },
     billing_alert: {
       provider: 'github-actions',
       threshold_usd: 500,

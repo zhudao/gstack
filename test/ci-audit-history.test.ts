@@ -2,15 +2,20 @@ import { afterAll, describe, expect, test } from 'bun:test';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import * as zlib from 'node:zlib';
 import {
   FetchGitHubTransport,
   GitHubActionsHistoryClient,
   HistoryDiskCache,
   collectJobsForRuns,
   collectWorkflowRunsBisected,
+  jobAttemptCacheKey,
+  normalizeJob,
   type HistoryTransport,
   type TransportResponse,
 } from '../lib/github-actions-history';
+import { redactHttpCredentials, summarizeSafeHttpErrorBody } from '../lib/github-actions-normalize';
+import { redactStderrText } from '../lib/ci-audit/report';
 import { ciAuditMain } from '../lib/ci-audit/cli';
 import { CiAuditError, type AuditReport } from '../lib/ci-audit/types';
 import {
@@ -450,5 +455,180 @@ describe('Step 11 transport & preflight boundary hardening', () => {
     expect(pre.truncated).toBe(true);
     expect(pre.truncationFlags).toContain('--max-list-calls');
     expect(pre.uncoveredRanges.length).toBe(4);
+  });
+
+  test('normalizeJob bounds untrusted fields and compacts unexecuted steps; v2 gzip cache enforces 16MB gunzip cap and v1-first prune', () => {
+    const raw = {
+      id: 42,
+      name: 'x'.repeat(400),
+      status: 'completed',
+      conclusion: 'success',
+      created_at: '2026-12-08T00:00:00Z',
+      started_at: '2026-12-08T00:00:02Z',
+      completed_at: '2026-12-08T00:00:30Z',
+      labels: Array.from({ length: 50 }, (_, i) => 'lbl-' + i + '-' + 'y'.repeat(200)),
+      steps: [
+        { number: 1, name: 'unexecuted', conclusion: null, started_at: null, completed_at: null },
+        ...Array.from({ length: 520 }, (_, i) => ({
+          number: i + 2,
+          name: 'step-' + i + '-' + 'z'.repeat(300),
+          conclusion: 'success',
+          started_at: '2026-12-08T00:00:02Z',
+          completed_at: '2026-12-08T00:00:03Z',
+        })),
+      ],
+    };
+    const norm = normalizeJob(raw, 100, 1, 'CI');
+    expect(norm.name.length).toBe(256);
+    expect(norm.labels.length).toBe(32);
+    expect(norm.labels[0]!.length).toBe(128);
+    expect(norm.steps!.length).toBe(500);
+    expect(norm.steps![0]!.name.startsWith('step-0-')).toBe(true);
+    expect(norm.steps![0]!.name.length).toBe(256);
+    expect(norm.created_at).toBe('2026-12-08T00:00:00Z');
+
+    // v2 cache key + gzip round-trip + 16 MB gunzip bomb rejection + v1-first prune
+    const dir = makeDir('ci-hist-v2cache-');
+    const stateRoot = path.join(dir, 'state');
+    const cache = new HistoryDiskCache({ repoRoot: dir, stateRoot });
+    const now = Date.parse('2026-12-08T12:00:00Z');
+    const v2Key = jobAttemptCacheKey(100, 1);
+    expect(v2Key).toBe('jobs:v2:100:1');
+    cache.set('acme/app', v2Key, [norm], now);
+    expect(cache.has('acme/app', v2Key, now)).toBe(true);
+    const roundTrip = cache.get<typeof norm[]>('acme/app', v2Key, now);
+    expect(roundTrip?.length).toBe(1);
+    expect(roundTrip![0]!.steps?.length).toBe(500);
+
+    // Verify file on disk is actually gzip-compressed (.v2.json.gz)
+    const repoCacheDir = fs.readdirSync(cache.cacheRoot).map((n) => path.join(cache.cacheRoot, n)).find((p) => fs.statSync(p).isDirectory())!;
+    const v2Files = fs.readdirSync(repoCacheDir).filter((f) => f.endsWith('.v2.json.gz'));
+    expect(v2Files.length).toBe(1);
+
+    // Replace gzip file with a >16 MB decompressed bomb (tiny compressed zeros -> >17 MB uncompressed) -> cache.get must refuse cleanly!
+    const bombBuf = zlib.gzipSync(Buffer.alloc(17 * 1024 * 1024, 0x20));
+    fs.writeFileSync(path.join(repoCacheDir, v2Files[0]!), bombBuf);
+    expect(cache.get('acme/app', v2Key, now)).toBeNull();
+
+    // v1-first eviction priority: seed one large v1 entry (newer mtime) and one valid v2 entry (older mtime)
+    const dir2 = makeDir('ci-hist-prune-');
+    const cache2 = new HistoryDiskCache({ repoRoot: dir2, stateRoot: path.join(dir2, 'state') });
+    cache2.set('acme/app', jobAttemptCacheKey(200, 1), [{ id: 1, pad: 'a'.repeat(50_000) }], now - 10_000);
+    cache2.set('acme/app', 'jobs:200:1', [{ id: 1, pad: 'b'.repeat(600_000) }], now);
+    // Prune with a tight maxMb that forces eviction -> v1 must be evicted while v2 survives!
+    const pruned = cache2.prune({ maxMb: 0.1, nowMs: now });
+    expect(pruned.removedFiles).toBeGreaterThanOrEqual(1);
+    expect(cache2.has('acme/app', 'jobs:200:1', now)).toBe(false);
+    expect(cache2.has('acme/app', jobAttemptCacheKey(200, 1), now)).toBe(true);
+  });
+
+  test('an API error message is masked before it is cut to 120 characters', () => {
+    const sample = ['ghp', 'a1B2'.repeat(9)].join('_');
+    const straddlingToken = summarizeSafeHttpErrorBody(JSON.stringify({ message: `${'x'.repeat(100)} ${sample} tail` }));
+    expect(straddlingToken).not.toContain('ghp_a1B2');
+    expect(straddlingToken.length).toBeLessThanOrEqual(120);
+    const straddlingUrl = summarizeSafeHttpErrorBody(JSON.stringify({ message: `${'y'.repeat(96)} https://user:${'hunter2'.repeat(4)}@proxy.example/x` }));
+    expect(straddlingUrl).not.toContain('hunter2');
+    expect(straddlingUrl.length).toBeLessThanOrEqual(120);
+  });
+
+  test('redacts Authorization Bearer/Basic headers and bare Bearer/Basic tokens case-insensitively before slicing', () => {
+    const basicB64 = Buffer.from('deploy:s3cr3tPass!').toString('base64');
+    const shortBasic = Buffer.from('a:b').toString('base64'); // 4 chars: YTpi
+    const opaqueBearer = ['tok', 'alpha', '987654321'].join('_');
+
+    // Explicit Authorization / Proxy-Authorization headers (mixed case, short & long, quoted)
+    const cases: Array<[string, string]> = [
+      [`Authorization: Bearer ${opaqueBearer} rejected`, opaqueBearer],
+      [`authorization: bearer short1 rejected`, 'short1'],
+      [`AUTHORIZATION: BASIC ${basicB64} denied`, basicB64],
+      [`authorization: basic ${shortBasic} denied`, shortBasic],
+      [`Proxy-Authorization: Basic "${basicB64}" failed`, basicB64],
+      [`Proxy-Authorization: Bearer 'short2' failed`, 'short2'],
+      // Bare Bearer/Basic patterns without an Authorization prefix
+      [`upstream rejected Bearer ${opaqueBearer} at edge`, opaqueBearer],
+      [`upstream rejected bearer ${opaqueBearer} at edge`, opaqueBearer],
+      [`upstream rejected Basic ${basicB64} at edge`, basicB64],
+      [`upstream rejected basic ${basicB64} at edge`, basicB64],
+    ];
+    for (const [msg, secret] of cases) {
+      const out = summarizeSafeHttpErrorBody(JSON.stringify({ message: msg }));
+      expect(out).not.toContain(secret);
+      expect(out).toContain('[REDACTED]');
+      // Double-redaction via CLI stderr scrubber stays idempotent (never turns [REDACTED] into [REDACTED]])
+      const twice = redactStderrText(out);
+      expect(twice).not.toContain(secret);
+      expect(twice).not.toContain('[REDACTED]]');
+    }
+
+    // Straddling the 120-character output cut and leading whitespace padding
+    const straddlingBearer = summarizeSafeHttpErrorBody(JSON.stringify({ message: `${'z'.repeat(108)} Bearer ${opaqueBearer}` }));
+    expect(straddlingBearer).not.toContain('tok_');
+    expect(straddlingBearer.length).toBeLessThanOrEqual(120);
+
+    const straddlingBasic = summarizeSafeHttpErrorBody(JSON.stringify({ message: `${'z'.repeat(108)} Basic ${basicB64}` }));
+    expect(straddlingBasic).not.toContain(basicB64.slice(0, 4));
+    expect(straddlingBasic.length).toBeLessThanOrEqual(120);
+
+    const paddedBearer = summarizeSafeHttpErrorBody(JSON.stringify({ message: `${' '.repeat(4090)}Bearer ${opaqueBearer}` }));
+    expect(paddedBearer).not.toContain(opaqueBearer);
+    expect(paddedBearer).toBe('Bearer [REDACTED]');
+
+    // Marker-only PEM secret following Authorization: Bearer still fails closed to [REDACTED]
+    const pemMarker = ['-----BEGIN ', 'PRIVATE KEY-----'].join('');
+    const pemOut = summarizeSafeHttpErrorBody(JSON.stringify({ message: `Authorization: Bearer ${pemMarker} body` }));
+    expect(pemOut).toBe('[REDACTED]');
+
+    // Short valid bare Basic credentials (including trailing period) are redacted without mangling English prose
+    expect(summarizeSafeHttpErrorBody(JSON.stringify({ message: 'rejected Basic dTpw at proxy' }))).toBe(
+      'rejected Basic [REDACTED] at proxy',
+    );
+    expect(summarizeSafeHttpErrorBody(JSON.stringify({ message: 'rejected Basic dTpw.' }))).toBe(
+      'rejected Basic [REDACTED].',
+    );
+    expect(summarizeSafeHttpErrorBody(JSON.stringify({ message: 'Basic auth failed: repository not found' }))).toBe(
+      'Basic auth failed: repository not found',
+    );
+
+    // URL passwords containing punctuation, '@', '#', or '?' (including dotless proxy/DB hosts) are masked whole
+    const punctUrl = ['sftp://deploy', ':violet!orchid', '@files.acme.net/upload'].join('');
+    const punctSummary = summarizeSafeHttpErrorBody(JSON.stringify({ message: `upstream ${punctUrl} failed` }));
+    expect(punctSummary).not.toContain('violet');
+    expect(punctSummary).not.toContain('orchid');
+    expect(redactStderrText(punctUrl)).toBe('sftp://[REDACTED]@files.acme.net/upload');
+
+    const httpAtUrl = ['http://deploy', ':pa@ss', '@corp-proxy/fetch'].join('');
+    expect(redactStderrText(httpAtUrl)).toBe('http://[REDACTED]@corp-proxy/fetch');
+    expect(summarizeSafeHttpErrorBody(JSON.stringify({ message: `failed ${httpAtUrl}` }))).toBe(
+      'failed http://[REDACTED]@corp-proxy/fetch',
+    );
+
+    const pgAtUrl = ['postgres://app', ':pa@ss', '@db-host/app'].join('');
+    expect(redactStderrText(pgAtUrl)).toBe('postgres://[REDACTED]@db-host/app');
+    expect(redactStderrText(['http://alice@acme.org', ':mysecret', '@proxy/path'].join(''))).toBe('http://[REDACTED]@proxy/path');
+    expect(redactStderrText(['sftp://deploy', ':vio#let', '@corp-proxy/upload'].join(''))).toBe('sftp://[REDACTED]@corp-proxy/upload');
+    expect(redactStderrText(['sftp://deploy', ':1234#abc', '@files.acme.net/upload'].join(''))).toBe('sftp://[REDACTED]@files.acme.net/upload');
+    expect(redactStderrText(['sftp://', ':1234#abc', '@files.acme.net/upload'].join(''))).toBe('sftp://[REDACTED]@files.acme.net/upload');
+    expect(redactStderrText(['ftp://backup', ':pa?ss', '@files.acme.net/x'].join(''))).toBe('ftp://[REDACTED]@files.acme.net/x');
+    expect(redactStderrText(['ftp://backup', ':99?secret', '@files.acme.net/x'].join(''))).toBe('ftp://[REDACTED]@files.acme.net/x');
+    expect(redactStderrText('https://example.com?email=a@b.com')).toBe('https://example.com?email=[REDACTED-pii.email]');
+    expect(redactStderrText('https://example.com:8443/path?email=a@b.com')).toBe('https://example.com:8443/path?email=[REDACTED-pii.email]');
+    expect(redactHttpCredentials(['Authorization: token ', '0123456789abcdef'.repeat(2), '01234567'].join(''))).toBe(
+      'Authorization: token [REDACTED]',
+    );
+
+    // Folded / newline-split auth headers and bare tokens stay redacted in raw stderr/trace paths
+    expect(redactHttpCredentials(`Authorization: Basic\r\n  ${basicB64}`)).not.toContain(basicB64);
+    expect(redactHttpCredentials(`Bearer\n${opaqueBearer}`)).not.toContain(opaqueBearer);
+    expect(redactHttpCredentials('Authorization: Bearer abc]defghijklmn')).toBe('Authorization: Bearer [REDACTED]');
+    expect(redactHttpCredentials('Authorization: Bearer [REDACTED-github.pat] ok')).toBe(
+      'Authorization: Bearer [REDACTED-github.pat] ok',
+    );
+
+    // Messages over 4096 chars omit raw text rather than cutting before redacting a long credential
+    const hugeUrlMsg = `https://user:${'p'.repeat(4200)}@proxy.example/x`;
+    const hugeSummary = summarizeSafeHttpErrorBody(JSON.stringify({ message: hugeUrlMsg }));
+    expect(hugeSummary).not.toContain('pppp');
+    expect(hugeSummary).toMatch(/^long JSON error message \(\d+ bytes\)$/);
   });
 });
