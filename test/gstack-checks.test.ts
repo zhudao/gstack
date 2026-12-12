@@ -9,7 +9,10 @@ import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { declaredVerify, healthStack, isOfflineEnv, manifestChecks, quickLine, testVerdict, type Outcome } from '../lib/checks';
+import { createHash } from 'node:crypto';
+import { VERDICT_BASIS_VERSION, declaredVerify, healthStack, isOfflineEnv, ledgerPath, manifestChecks, quickLine, readLedger, testVerdict, type Outcome } from '../lib/checks';
+import { mergeTestOutcomes } from '../lib/checks-fallback';
+import { parseSummary } from '../lib/pregate/summary';
 import type { CheckResult } from '../lib/pregate/types';
 import { BASE_PREGATE, ROOT, cleanup, commit, makeFixtureRepo, runBin, write, type FixtureRepo } from './helpers/pregate-fixture';
 
@@ -111,6 +114,53 @@ describe('testVerdict', () => {
     expect(testVerdict(r({ status: 'incomplete', cause: 'environment', detail: 'not on PATH' } as Partial<CheckResult>)).verdict).toBe('ENV');
     const owed = testVerdict(r({ status: 'requires-remote', remote: [{ lane: 'windows.yml/windows-shard', receipt: null } as any] }));
     expect([owed.verdict, owed.notCovered]).toEqual(['PASS', ['windows.yml/windows-shard']]);
+    const remoteOnly = testVerdict(r({ status: 'requires-remote', deferredOnly: true, remote: [{ lane: 'windows.yml/windows-shard', receipt: null } as any], detail: 'no local lane; 1 requires-remote obligation(s)' }));
+    expect([remoteOnly.verdict, remoteOnly.notCovered]).toEqual(['DEFERRED', ['windows.yml/windows-shard']]);
+    const deferredOnly = testVerdict(r({ status: 'pass', deferred: ['tests/live/**'], deferredOnly: true, detail: 'no local lane; 0 requires-remote obligation(s); 1 test file(s) in declared test trees not run here (CI tier: tests/live/**)' }));
+    expect([deferredOnly.verdict, deferredOnly.notCovered]).toEqual(['DEFERRED', ['tests/live/**']]);
+    expect(deferredOnly.detail).toContain('not run here');
+    expect(deferredOnly.detail).toContain('tests/live/**');
+    const mixed = testVerdict(r({ status: 'pass', deferred: ['tests/live/**'], detail: '1 tests ran in 1 file(s), exit 0' }));
+    expect([mixed.verdict, mixed.notCovered]).toEqual(['PASS', ['tests/live/**']]);
+  });
+});
+
+describe('parseSummary skipped vs executed', () => {
+  // Value: protects=all-skipped and todo-only outputs across Node, Bun, Jest, and Vitest report executed=0 with exact skipped count,
+  //   while mixed pass/fail+skip outputs count only executed passes+failures and bare # tests 0 stays executed=0, skipped=0;
+  //   fails_when=totals include skips/todos or skipped/todo segments break Jest/Vitest regexes; seam=parseSummary
+  test('separates executed from skipped across Node, Bun, Jest, and Vitest while preserving bare # tests 0', () => {
+    expect(parseSummary('# tests 0')).toEqual({ executed: 0, skipped: 0, failed: 0 });
+    expect(parseSummary('ℹ tests 1\nℹ suites 0\nℹ pass 0\nℹ fail 0\nℹ cancelled 0\nℹ skipped 1\nℹ todo 0\nℹ duration_ms 8.1')).toEqual({ executed: 0, skipped: 1, failed: 0 });
+    expect(parseSummary('# tests 2\n# suites 0\n# pass 0\n# fail 0\n# cancelled 0\n# skipped 1\n# todo 1')).toEqual({ executed: 0, skipped: 2, failed: 0 });
+    expect(parseSummary('ℹ tests 3\nℹ suites 0\nℹ pass 1\nℹ fail 1\nℹ cancelled 0\nℹ skipped 1\nℹ todo 0')).toEqual({ executed: 2, skipped: 1, failed: 1 });
+    expect(parseSummary(' 0 pass\n 1 skip\n 0 fail\nRan 1 test across 1 file. [4.00ms]', 'bun test {files}')).toEqual({ executed: 0, skipped: 1, failed: 0 });
+    expect(parseSummary(' 0 pass\n 2 todo\n 0 fail\nRan 2 tests across 1 file. [2.00ms]', 'bun test {files}')).toEqual({ executed: 0, skipped: 2, failed: 0 });
+    expect(parseSummary(' 1 pass\n 1 skip\n 1 todo\n 0 fail\n 1 expect() calls\nRan 3 tests across 1 file. [5.00ms]', 'bun test {files}')).toEqual({ executed: 1, skipped: 2, failed: 0 });
+    expect(parseSummary(' 0 pass\n 1 skip\n 1 fail\nRan 2 tests across 1 file. [5.00ms]', 'bun test {files}')).toEqual({ executed: 1, skipped: 1, failed: 1 });
+    expect(parseSummary('Tests:       3 skipped, 3 total')).toEqual({ executed: 0, skipped: 3, failed: 0 });
+    expect(parseSummary('Tests:       2 todo, 2 total')).toEqual({ executed: 0, skipped: 2, failed: 0 });
+    expect(parseSummary('Tests:       1 failed, 2 skipped, 1 todo, 5 passed, 9 total')).toEqual({ executed: 6, skipped: 3, failed: 1 });
+    expect(parseSummary('Tests:       0 total')).toEqual({ executed: 0, skipped: 0, failed: 0 });
+    expect(parseSummary('      Tests  3 skipped (3)')).toEqual({ executed: 0, skipped: 3, failed: 0 });
+    expect(parseSummary('      Tests  1 skipped | 2 todo (3)')).toEqual({ executed: 0, skipped: 3, failed: 0 });
+    expect(parseSummary('      Tests  1 failed | 2 skipped | 3 passed (6)')).toEqual({ executed: 4, skipped: 2, failed: 1 });
+    expect(parseSummary('      Tests  2 passed | 1 skipped | 1 todo (4)')).toEqual({ executed: 2, skipped: 2, failed: 0 });
+    expect(parseSummary('      Tests  no tests')).toEqual({ executed: 0, skipped: 0, failed: 0 });
+    expect(parseSummary('===== 3 skipped in 0.05s =====')).toEqual({ executed: 0, skipped: 3, failed: 0 });
+    expect(parseSummary('===== 1 failed, 2 passed, 3 skipped in 0.1s =====')).toEqual({ executed: 3, skipped: 3, failed: 1 });
+    expect(parseSummary('===== 3 xfailed in 0.10s =====')).toEqual({ executed: 3, skipped: 0, failed: 0 });
+    expect(parseSummary('===== 1 passed, 1 xfailed, 1 xpassed, 1 skipped in 0.10s =====')).toEqual({ executed: 3, skipped: 1, failed: 0 });
+    // CRLF line endings must not split summary blocks into false executed counts.
+    expect(parseSummary('ℹ tests 2\r\nℹ suites 0\r\nℹ pass 0\r\nℹ fail 0\r\nℹ cancelled 0\r\nℹ skipped 2\r\nℹ todo 0\r\n')).toEqual({ executed: 0, skipped: 2, failed: 0 });
+    expect(parseSummary(' 0 pass\r\n 1 skip\r\n 0 fail\r\nRan 1 test across 1 file. [4.00ms]\r\n', 'bun test {files}')).toEqual({ executed: 0, skipped: 1, failed: 0 });
+    // Bun snapshot summary lines must not hide pass/fail/skip counts above them.
+    expect(parseSummary(' 0 pass\n 1 skip\n 0 fail\n snapshots: +1 added\nRan 1 test across 1 file. [4.00ms]', 'bun test {files}')).toEqual({ executed: 0, skipped: 1, failed: 0 });
+    expect(parseSummary(' 1 pass\n 1 skip\n 1 todo\n 1 fail\n snapshots: +1 added\nRan 4 tests across 1 file. [4.00ms]', 'bun test {files}')).toEqual({ executed: 2, skipped: 2, failed: 1 });
+    // Multi-suite scripts combine complete summaries so a passing second suite never erases an earlier failure.
+    expect(parseSummary('ℹ tests 1\nℹ pass 0\nℹ fail 1\nℹ skipped 0\nℹ tests 1\nℹ pass 1\nℹ fail 0\nℹ skipped 0')).toEqual({ executed: 2, skipped: 0, failed: 1 });
+    expect(parseSummary('ℹ tests 1\nℹ pass 1\nℹ fail 0\nℹ skipped 0\nℹ tests 1\nℹ pass 0\nℹ fail 0\nℹ skipped 1')).toEqual({ executed: 1, skipped: 1, failed: 0 });
+    expect(parseSummary(' 0 pass\n 1 fail\nRan 1 test across 1 file.\n 1 pass\n 0 fail\nRan 1 test across 1 file.', 'bun test {files}')).toEqual({ executed: 2, skipped: 0, failed: 1 });
   });
 });
 
@@ -128,6 +178,16 @@ describe('quickLine', () => {
     expect(quickLine([o('tests', 'INCOMPLETE')]).red.map(r => r.name)).toEqual(['tests']);
     expect(quickLine([o('typecheck', 'FAIL')]).line).toBe('VERIFY FAIL: typecheck exit 1');
     expect(quickLine([o('typecheck', 'PASS'), o('tests', 'TOO_BROAD')]).line).toBe('VERIFY PASS: typecheck in 0.2s (not run: tests TOO_BROAD)');
+    const defTests: Outcome = { name: 'tests', verdict: 'DEFERRED', ms: 100, detail: 'not run here', lines: [], notCovered: ['tests/live/**'] };
+    expect(quickLine([defTests])).toEqual({ red: [], line: 'VERIFY skipped: nothing ran to a result (tests DEFERRED (not run here: tests/live/**))' });
+    expect(quickLine([o('typecheck', 'PASS'), defTests]).line).toBe('VERIFY PASS: typecheck in 0.2s (not run: tests DEFERRED (not run here: tests/live/**))');
+    const mixedPass: Outcome = { name: 'tests', verdict: 'PASS', ms: 100, detail: '1 tests ran', lines: [], notCovered: ['tests/live/**'] };
+    expect(quickLine([o('typecheck', 'PASS'), mixedPass]).line).toBe('VERIFY PASS: typecheck, tests in 0.2s (not run here: tests/live/**)');
+    // mergeTestOutcomes preserves PASS+DEFERRED -> PASS with notCovered and DEFERRED+DEFERRED -> DEFERRED.
+    const mergedPassDef = mergeTestOutcomes(o('tests', 'PASS'), defTests, 20);
+    expect([mergedPassDef.verdict, mergedPassDef.notCovered]).toEqual(['PASS', ['tests/live/**']]);
+    const mergedDefDef = mergeTestOutcomes(defTests, { ...defTests, notCovered: ['apps/web/e2e/**'] }, 20);
+    expect([mergedDefDef.verdict, mergedDefDef.notCovered]).toEqual(['DEFERRED', ['apps/web/e2e/**', 'tests/live/**']]);
   });
 });
 
@@ -307,6 +367,156 @@ describe('gstack-checks on a fixture repo', () => {
     const zero = z.checks(['run', '--only', 'tests'], { PATH: `${stub}:${process.env.PATH ?? ''}` });
     expect(zero.out).toContain('CHECK tests ZERO_RUN');
     expect(zero.status).toBe(1);
+  }, 60_000);
+
+  // Value: protects=real Node and Bun all-skipped test files fail as ZERO_RUN across run/quick/status (never PASS),
+  //   while removing .skip executes the body and passes, and offline fallback runner rejects skipped-only runs too;
+  //   fails_when=runner totals count skipped tests as executed; seam=real node --test, bun test, and gstack-checks CLI
+  test('all-skipped Node, Bun, and fallback runner selections fail ZERO_RUN; active tests pass', () => {
+    // 1. Real node --test all-skipped vs active control
+    const nodeFx = setup('node --test {files}');
+    const nodeMark = path.join(nodeFx.repo.root, 'node-marker');
+    expect(nodeFx.checks(['trust']).status).toBe(0);
+    commit(nodeFx.repo, {
+      'test/util.test.js': `const test = require('node:test');\nconst fs = require('node:fs');\ntest.skip('record', () => { fs.writeFileSync(${JSON.stringify(nodeMark)}, 'ran'); });\n`,
+    });
+    const nodeRun = run(nodeFx);
+    expect(nodeRun.status).toBe(1);
+    expect(nodeRun.out).toContain('CHECK tests ZERO_RUN');
+    expect(nodeRun.out).toContain('1 skipped, 0 executed');
+    expect(fs.existsSync(nodeMark)).toBe(false);
+    const nodeQuick = nodeFx.checks(['quick']);
+    expect(nodeQuick.status).toBe(1);
+    expect(nodeQuick.out).toContain('VERIFY FAIL: tests ZERO_RUN');
+    expect(nodeFx.checks(['status']).status).toBe(1);
+    expect(nodeFx.checks(['status']).out).toContain('tests=ZERO_RUN');
+    write(nodeFx.repo.work, 'test/util.test.js', `const test = require('node:test');\nconst fs = require('node:fs');\ntest('record', () => { fs.writeFileSync(${JSON.stringify(nodeMark)}, 'ran'); });\n`);
+    expect(run(nodeFx).status).toBe(0);
+    expect(fs.existsSync(nodeMark)).toBe(true);
+
+    // 2. Real bun test all-skipped vs active control
+    const bunCfg = process.platform === 'win32' ? 'NUL' : '/dev/null';
+    const bunFx = setup(`bun --no-env-file --config=${bunCfg} test {files}`);
+    const bunMark = path.join(bunFx.repo.root, 'bun-marker');
+    expect(bunFx.checks(['trust']).status).toBe(0);
+    commit(bunFx.repo, {
+      'test/util.test.js': `import { test } from 'bun:test';\nimport * as fs from 'node:fs';\ntest.skip('record', () => { fs.writeFileSync(${JSON.stringify(bunMark)}, 'ran'); });\n`,
+    });
+    const bunRun = run(bunFx);
+    expect(bunRun.status).toBe(1);
+    expect(bunRun.out).toContain('CHECK tests ZERO_RUN');
+    expect(bunRun.out).toContain('1 skipped, 0 executed');
+    expect(fs.existsSync(bunMark)).toBe(false);
+    expect(bunFx.checks(['quick']).status).toBe(1);
+    expect(bunFx.checks(['status']).out).toContain('tests=ZERO_RUN');
+    write(bunFx.repo.work, 'test/util.test.js', `import { test } from 'bun:test';\nimport * as fs from 'node:fs';\ntest('record', () => { fs.writeFileSync(${JSON.stringify(bunMark)}, 'ran'); });\n`);
+    expect(run(bunFx).status).toBe(0);
+    expect(fs.existsSync(bunMark)).toBe(true);
+
+    // 3. Local-fallback runner (no origin/main): all-skipped Node/Jest/Vitest outputs fail ZERO_RUN, mixed pass+skip passes.
+    const fbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gstack-checks-fb-skip-'));
+    dirs.push(fbDir);
+    const gitEnv = { ...process.env, ...nodeFx.repo.env };
+    expect(spawnSync('git', ['init', '-q', '-b', 'main'], { cwd: fbDir, env: gitEnv, timeout: 30_000 }).status).toBe(0);
+    write(fbDir, 'package.json', JSON.stringify({ name: 'fb', scripts: { test: 'node --test test/skip.test.js' } }) + '\n');
+    write(fbDir, 'test/skip.test.js', "const test = require('node:test');\ntest.skip('only skipped', () => {});\n");
+    expect(spawnSync('git', ['add', '-A'], { cwd: fbDir, env: gitEnv, timeout: 30_000 }).status).toBe(0);
+    expect(spawnSync('git', ['commit', '-qm', 'init'], { cwd: fbDir, env: gitEnv, timeout: 30_000 }).status).toBe(0);
+    const fbSkip = runBin(nodeFx.repo, 'gstack-checks', ['run', '--allow-repo-commands'], { GSTACK_OFFLINE: '1' }, fbDir);
+    expect(fbSkip.status).toBe(1);
+    expect(fbSkip.out).toContain('CHECK tests ZERO_RUN');
+    expect(fbSkip.out).toContain('1 skipped, 0 executed');
+    write(fbDir, 'test/skip.test.js', "const test = require('node:test');\ntest('runs', () => {});\ntest.skip('skips', () => {});\n");
+    const fbMix = runBin(nodeFx.repo, 'gstack-checks', ['run', '--allow-repo-commands'], { GSTACK_OFFLINE: '1' }, fbDir);
+    expect(fbMix.status).toBe(0);
+    expect(fbMix.out).toContain('CHECK tests PASS');
+    expect(fbMix.out).toContain('1 skipped');
+  }, 60_000);
+
+  // Value: protects=upgraded verdict rules invalidate pre-upgrade same-tree PASS ledgers in status and selective reruns
+  //   without invalidating command trust (commandSet stays identical); fails_when=old unversioned basis stays READY_FOR_SHIP
+  //   or carries stale tests=PASS across --only typecheck, or upgrading breaks TRUST trusted; seam=real ledger file & CLI
+  test('versioned verdict basis rejects stale pre-upgrade PASS ledgers without invalidating command trust', () => {
+    expect(VERDICT_BASIS_VERSION).toBeGreaterThanOrEqual(2);
+    const s = setup();
+    commit(s.repo, { 'lib/util.js': 'exports.add = (a, b) => b + a;\n' });
+    expect(s.checks(['trust']).status).toBe(0);
+    expect(run(s).status).toBe(0);
+    expect(s.checks(['status']).status).toBe(0);
+
+    // Overwrite last-run.json with a pre-upgrade (unversioned basis) same-tree PASS ledger.
+    const env = { ...process.env, ...s.repo.env };
+    const file = ledgerPath(s.repo.work, env);
+    const current = readLedger(file);
+    if (!current) throw new Error(`missing ledger at ${file}`);
+    const baseSha = s.repo.git('rev-parse', 'origin/main');
+    const configDigest = createHash('sha256')
+      .update(fs.readFileSync(path.join(s.repo.work, '.gstack/pregate.json')))
+      .digest('hex');
+    const oldBasis = createHash('sha256')
+      .update(JSON.stringify(['origin/main', baseSha, 'origin/main:.gstack/pregate.json', configDigest]))
+      .digest('hex');
+    expect(oldBasis).not.toBe(current.basis);
+    fs.writeFileSync(file, JSON.stringify({
+      ...current,
+      basis: oldBasis,
+    }, null, 2) + '\n');
+
+    // Command trust stays valid, while status rejects the stale ledger.
+    expect(s.checks(['detect']).out).toContain('TRUST trusted');
+    const staleSt = s.checks(['status']);
+    expect(staleSt.status).toBe(1);
+    expect(staleSt.out).toStartWith('NOT_READY');
+    expect(staleSt.out).toContain('verdict rules changed');
+
+    // Selective rerun (--only typecheck) must NOT carry forward stale tests=PASS.
+    expect(run(s, '--only', 'typecheck').status).toBe(0);
+    const afterPartial = s.checks(['status']);
+    expect(afterPartial.status).toBe(1);
+    expect(afterPartial.out).toContain('tests=not run');
+
+    // Re-running tests writes the new versioned basis and restores READY_FOR_SHIP.
+    expect(run(s, '--only', 'tests').status).toBe(0);
+    expect(s.checks(['status']).status).toBe(0);
+    expect(s.checks(['status']).out).toStartWith('READY_FOR_SHIP');
+  }, 60_000);
+
+  // Value: protects=a diff touching only a remote platform lane reports DEFERRED (not PASS) with NOT_COVERED and
+  //   clears status as READY_FOR_SHIP naming that platform lane; fails_when=remote-only selection claims PASS or
+  //   deadlocks status; seam=real bin/gstack-checks quick/run/status on a fixture repo with a Windows-only workflow lane
+  test('remote-only platform lane selection reports DEFERRED with NOT_COVERED and READY_FOR_SHIP', () => {
+    const unitWorkflow = 'name: Unit\non: [pull_request]\njobs:\n  unit:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: node --test test/util.test.js\n';
+    const winWorkflow = 'name: Windows\non: [pull_request]\njobs:\n  win-unit:\n    runs-on: windows-latest\n    steps:\n      - run: node --test test/win/win.test.js\n';
+    const repo = makeFixtureRepo({
+      prefix: 'gstack-checks-remote-only-',
+      pregate: {
+        ...BASE_PREGATE,
+        dependencies: { ...BASE_PREGATE.dependencies, 'lib/win.js': ['test/win/win.test.js'] },
+      },
+      baseFiles: {
+        'lib/win.js': 'exports.ok = true;\n',
+        'test/win/win.test.js': "const test = require('node:test');\ntest('win', () => {});\n",
+        '.github/workflows/free-tests.yml': unitWorkflow,
+        '.github/workflows/windows.yml': winWorkflow,
+      },
+    });
+    repos.push(repo);
+    commit(repo, { 'lib/win.js': 'exports.ok = false;\n' });
+    expect(runBin(repo, 'gstack-checks', ['trust', '--base', 'main']).status).toBe(0);
+    const q = runBin(repo, 'gstack-checks', ['quick', '--base', 'main']);
+    expect(q.status).toBe(0);
+    expect(q.out).toContain('tests DEFERRED (not run here: windows.yml/win-unit)');
+    expect(q.out).not.toContain('VERIFY PASS: tests');
+    const r = runBin(repo, 'gstack-checks', ['run', '--base', 'main']);
+    expect(r.status).toBe(0);
+    expect(r.out).toContain('CHECK tests DEFERRED');
+    expect(r.out).toContain('NOT_COVERED windows.yml/win-unit');
+    const st = runBin(repo, 'gstack-checks', ['status', '--base', 'main']);
+    expect(st.status).toBe(0);
+    expect(st.out).toStartWith('READY_FOR_SHIP');
+    expect(st.out).toContain('tests=DEFERRED');
+    expect(st.out).toContain('not_covered=windows.yml/win-unit');
+    expect(st.out).toContain('windows.yml/win-unit');
   }, 60_000);
 
   // Value: protects=private 0o600 raw logs on both runCommand and runTests, first-failure recovery across 4 layers, and raw
@@ -560,15 +770,14 @@ describe('gstack-checks on a fixture repo', () => {
     expect(spawnSync('git', ['commit', '-qm', 'init'], { cwd: offlineMaster, env: gitEnv, timeout: 30_000 }).status).toBe(0);
 
     const offDetect = runBin(repo, 'gstack-checks', ['detect'], {}, offlineMaster);
-    expect(offDetect.status).toBe(3);
-    expect(offDetect.err).toContain('origin/master is not a resolvable commit');
-    expect(offDetect.err).toContain('no origin remote is configured, so origin/master is unavailable');
+    expect(offDetect.status, offDetect.err).toBe(0);
+    expect(offDetect.out).toContain('CHECKS: none');
+    expect(offDetect.err).not.toContain('POLICY_SOURCE_UNAVAILABLE');
     expect(offDetect.err).not.toMatch(/git\s+fetch/i);
-    expect(offDetect.err).not.toContain('origin/main is not a resolvable commit');
 
     const offQuick = runBin(repo, 'gstack-checks', ['quick'], {}, offlineMaster);
     expect(offQuick.status).toBe(0);
-    expect(offQuick.out).toMatch(/^VERIFY skipped: no origin\/master to compare against .*\(POLICY_SOURCE_UNAVAILABLE\)\n$/);
+    expect(offQuick.out).toContain('VERIFY skipped: the repo declares no checks or tests');
 
     // A local tag or branch named origin/master must never spoof refs/remotes/origin/master (offline or online).
     expect(spawnSync('git', ['tag', 'origin/master'], { cwd: offlineMaster, env: gitEnv, timeout: 30_000 }).status).toBe(0);
@@ -602,7 +811,7 @@ describe('gstack-checks on a fixture repo', () => {
       repo.git('branch', '-D', 'origin/master');
     }
 
-    // Negative control: offline main-only checkout still references origin/main.
+    // Negative control: offline main-only checkout falls back cleanly to CHECKS: none, and still refuses a spoofed origin/main tag.
     const offlineMain = fs.mkdtempSync(path.join(os.tmpdir(), 'gstack-checks-offline-main-'));
     dirs.push(offlineMain);
     expect(spawnSync('git', ['init', '-q', '-b', 'main'], { cwd: offlineMain, env: gitEnv, timeout: 30_000 }).status).toBe(0);
@@ -611,8 +820,12 @@ describe('gstack-checks on a fixture repo', () => {
     expect(spawnSync('git', ['commit', '-qm', 'init'], { cwd: offlineMain, env: gitEnv, timeout: 30_000 }).status).toBe(0);
 
     const offMainDetect = runBin(repo, 'gstack-checks', ['detect'], {}, offlineMain);
-    expect(offMainDetect.status).toBe(3);
-    expect(offMainDetect.err).toContain('origin/main is not a resolvable commit');
+    expect(offMainDetect.status, offMainDetect.err).toBe(0);
+    expect(offMainDetect.out).toContain('CHECKS: none');
+    expect(spawnSync('git', ['tag', 'origin/main'], { cwd: offlineMain, env: gitEnv, timeout: 30_000 }).status).toBe(0);
+    const spoofedMain = runBin(repo, 'gstack-checks', ['detect'], {}, offlineMain);
+    expect(spoofedMain.status).toBe(3);
+    expect(spoofedMain.err).toContain('origin/main is not a resolvable commit');
   }, 60_000);
 });
 
@@ -649,47 +862,44 @@ describe('offline mode (GSTACK_OFFLINE) and missing origin remote', () => {
     expect(spawnSync('git', ['add', '-A'], { cwd: unfetched, env: gitEnv, timeout: 30_000 }).status).toBe(0);
     expect(spawnSync('git', ['commit', '-qm', 'init'], { cwd: unfetched, env: gitEnv, timeout: 30_000 }).status).toBe(0);
 
-    // Online mode (GSTACK_OFFLINE unset or 0) preserves the existing git fetch fix hint verbatim.
-    for (const env of [{ GSTACK_OFFLINE: '' }, { GSTACK_OFFLINE: '0' }, { GSTACK_OFFLINE: 'false' }]) {
-      const onlineDefault = runBin(repo, 'gstack-checks', ['detect'], env, unfetched);
-      expect(onlineDefault.status).toBe(3);
-      expect(onlineDefault.err).toContain('(POLICY_SOURCE_UNAVAILABLE)');
-      expect(onlineDefault.err).toContain('origin/main is not a resolvable commit');
-      expect(onlineDefault.err).toContain('fix: git fetch origin main --depth=1 (the working-tree copy is never used silently)');
+    // When origin/main is unfetched and HEAD exists, both online and offline detect fall back cleanly to local manifests (exit 0, CHECKS: none when empty).
+    for (const env of [{ GSTACK_OFFLINE: '' }, { GSTACK_OFFLINE: '0' }, { GSTACK_OFFLINE: 'false' }, { GSTACK_OFFLINE: '1' }, { GSTACK_OFFLINE: 'true' }]) {
+      const detDefault = runBin(repo, 'gstack-checks', ['detect'], env, unfetched);
+      expect(detDefault.status, detDefault.err).toBe(0);
+      expect(detDefault.out).toContain('CHECKS: none');
+      expect(detDefault.err).not.toContain('POLICY_SOURCE_UNAVAILABLE');
+      expect(detDefault.out + detDefault.err).not.toMatch(/git\s+fetch/i);
 
-      const onlineExplicit = runBin(repo, 'gstack-checks', ['detect', '--base', 'main'], env, unfetched);
-      expect(onlineExplicit.status).toBe(3);
-      expect(onlineExplicit.err).toContain('fix: git fetch origin main --depth=1 (the working-tree copy is never used silently)');
-    }
-
-    // Offline mode (GSTACK_OFFLINE=1 or true) stays fail-closed (exit 3, POLICY_SOURCE_UNAVAILABLE) with zero git fetch hints.
-    for (const env of [{ GSTACK_OFFLINE: '1' }, { GSTACK_OFFLINE: 'true' }]) {
-      const offDefault = runBin(repo, 'gstack-checks', ['detect'], env, unfetched);
-      expect(offDefault.status).toBe(3);
-      expect(offDefault.out).toBe('');
-      expect(offDefault.err).toContain('(POLICY_SOURCE_UNAVAILABLE)');
-      expect(offDefault.err).toContain('origin/main is not a resolvable commit');
-      expect(offDefault.err).toContain('GSTACK_OFFLINE');
-      expect(offDefault.err).not.toMatch(/git\s+fetch/i);
-
-      const offExplicit = runBin(repo, 'gstack-checks', ['detect', '--base', 'main'], env, unfetched);
-      expect(offExplicit.status).toBe(3);
-      expect(offExplicit.out).toBe('');
-      expect(offExplicit.err).toContain('(POLICY_SOURCE_UNAVAILABLE)');
-      expect(offExplicit.err).toContain('origin/main is not a resolvable commit');
-      expect(offExplicit.err).toContain('GSTACK_OFFLINE');
-      expect(offExplicit.err).not.toMatch(/git\s+fetch/i);
+      const detExplicit = runBin(repo, 'gstack-checks', ['detect', '--base', 'main'], env, unfetched);
+      expect(detExplicit.status, detExplicit.err).toBe(0);
+      expect(detExplicit.out).toContain('CHECKS: none');
+      expect(detExplicit.err).not.toContain('POLICY_SOURCE_UNAVAILABLE');
 
       const offRun = runBin(repo, 'gstack-checks', ['run'], env, unfetched);
       expect(offRun.status).toBe(3);
-      expect(offRun.err).toContain('(POLICY_SOURCE_UNAVAILABLE)');
+      expect(offRun.out).toContain('CHECKS: none');
+      expect(offRun.err).not.toContain('POLICY_SOURCE_UNAVAILABLE');
       expect(offRun.err).not.toMatch(/git\s+fetch/i);
 
       const offQuick = runBin(repo, 'gstack-checks', ['quick'], env, unfetched);
       expect(offQuick.status).toBe(0);
-      expect(offQuick.out).toMatch(/^VERIFY skipped: no origin\/main to compare against .*\(POLICY_SOURCE_UNAVAILABLE\)\n$/);
+      expect(offQuick.out).toContain('VERIFY skipped: the repo declares no checks or tests');
       expect(offQuick.out + offQuick.err).not.toMatch(/git\s+fetch/i);
     }
+
+    // Unborn repository (zero commits): cannot build a HEAD fallback, so online mode keeps the git fetch hint and GSTACK_OFFLINE=1 suppresses it.
+    const unborn = fs.mkdtempSync(path.join(os.tmpdir(), 'gstack-checks-unborn-'));
+    dirs.push(unborn);
+    expect(spawnSync('git', ['init', '-q', '-b', 'main'], { cwd: unborn, env: gitEnv, timeout: 30_000 }).status).toBe(0);
+    expect(spawnSync('git', ['remote', 'add', 'origin', repo.origin], { cwd: unborn, env: gitEnv, timeout: 30_000 }).status).toBe(0);
+    const unbornOnline = runBin(repo, 'gstack-checks', ['detect'], { GSTACK_OFFLINE: '' }, unborn);
+    expect(unbornOnline.status).toBe(3);
+    expect(unbornOnline.err).toContain('fix: git fetch origin main --depth=1 (the working-tree copy is never used silently)');
+    const unbornOffline = runBin(repo, 'gstack-checks', ['detect'], { GSTACK_OFFLINE: '1' }, unborn);
+    expect(unbornOffline.status).toBe(3);
+    expect(unbornOffline.err).toContain('(POLICY_SOURCE_UNAVAILABLE)');
+    expect(unbornOffline.err).toContain('GSTACK_OFFLINE');
+    expect(unbornOffline.err).not.toMatch(/git\s+fetch/i);
 
     // When origin/main IS already present locally, GSTACK_OFFLINE=1 succeeds cleanly; an ambiguous tag/branch still refuses without git fetch.
     const okOffline = runBin(repo, 'gstack-checks', ['detect'], { GSTACK_OFFLINE: '1' });
@@ -724,24 +934,31 @@ describe('offline mode (GSTACK_OFFLINE) and missing origin remote', () => {
     expect(spawnSync('git', ['commit', '-qm', 'init'], { cwd: localOnly, env: gitEnv, timeout: 30_000 }).status).toBe(0);
 
     const noRemoteDefault = runBin(repo, 'gstack-checks', ['detect'], {}, localOnly);
-    expect(noRemoteDefault.status).toBe(3);
-    expect(noRemoteDefault.err).toContain('(POLICY_SOURCE_UNAVAILABLE)');
-    expect(noRemoteDefault.err).toContain('origin/master is not a resolvable commit');
-    expect(noRemoteDefault.err).toContain('no origin remote is configured');
+    expect(noRemoteDefault.status, noRemoteDefault.err).toBe(0);
+    expect(noRemoteDefault.out).toContain('CHECKS: none');
+    expect(noRemoteDefault.err).not.toContain('POLICY_SOURCE_UNAVAILABLE');
     expect(noRemoteDefault.err).not.toMatch(/git\s+fetch/i);
 
     const noRemoteExplicit = runBin(repo, 'gstack-checks', ['detect', '--base', 'master'], {}, localOnly);
-    expect(noRemoteExplicit.status).toBe(3);
-    expect(noRemoteExplicit.err).toContain('no origin remote is configured');
+    expect(noRemoteExplicit.status, noRemoteExplicit.err).toBe(0);
+    expect(noRemoteExplicit.out).toContain('CHECKS: none');
     expect(noRemoteExplicit.err).not.toMatch(/git\s+fetch/i);
 
-    // Once an origin remote is configured, online mode restores the git fetch hint and GSTACK_OFFLINE=1 suppresses it.
-    expect(spawnSync('git', ['remote', 'add', 'origin', repo.origin], { cwd: localOnly, env: gitEnv, timeout: 30_000 }).status).toBe(0);
-    const onlineWithOrigin = runBin(repo, 'gstack-checks', ['detect'], { GSTACK_OFFLINE: '' }, localOnly);
+    // On an unborn repo without commits, missing origin suppresses git fetch; adding origin restores it online and GSTACK_OFFLINE=1 suppresses it.
+    const unbornLocal = fs.mkdtempSync(path.join(os.tmpdir(), 'gstack-checks-unborn-local-'));
+    dirs.push(unbornLocal);
+    expect(spawnSync('git', ['init', '-q', '-b', 'master'], { cwd: unbornLocal, env: gitEnv, timeout: 30_000 }).status).toBe(0);
+    const noOriginUnborn = runBin(repo, 'gstack-checks', ['detect'], {}, unbornLocal);
+    expect(noOriginUnborn.status).toBe(3);
+    expect(noOriginUnborn.err).toContain('no origin remote is configured');
+    expect(noOriginUnborn.err).not.toMatch(/git\s+fetch/i);
+
+    expect(spawnSync('git', ['remote', 'add', 'origin', repo.origin], { cwd: unbornLocal, env: gitEnv, timeout: 30_000 }).status).toBe(0);
+    const onlineWithOrigin = runBin(repo, 'gstack-checks', ['detect'], { GSTACK_OFFLINE: '' }, unbornLocal);
     expect(onlineWithOrigin.status).toBe(3);
     expect(onlineWithOrigin.err).toContain('git fetch origin master --depth=1');
 
-    const offlineWithOrigin = runBin(repo, 'gstack-checks', ['detect'], { GSTACK_OFFLINE: '1' }, localOnly);
+    const offlineWithOrigin = runBin(repo, 'gstack-checks', ['detect'], { GSTACK_OFFLINE: '1' }, unbornLocal);
     expect(offlineWithOrigin.status).toBe(3);
     expect(offlineWithOrigin.err).toContain('GSTACK_OFFLINE');
     expect(offlineWithOrigin.err).not.toMatch(/git\s+fetch/i);
@@ -781,8 +998,9 @@ describe('offline mode (GSTACK_OFFLINE) and missing origin remote', () => {
     );
 
     const res = runBin(repo, 'gstack-checks', ['detect'], { GSTACK_OFFLINE: '1', PATH: `${shimDir}:${origPath}` }, unfetched);
-    expect(res.status).toBe(3);
-    expect(res.err).toContain('(POLICY_SOURCE_UNAVAILABLE)');
+    expect(res.status, res.err).toBe(0);
+    expect(res.out).toContain('CHECKS: none');
+    expect(res.err).not.toContain('POLICY_SOURCE_UNAVAILABLE');
     expect(res.err).not.toMatch(/git\s+fetch/i);
 
     const calls = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').trim().split('\n') : [];
