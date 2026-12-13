@@ -1121,12 +1121,15 @@ ones, and the arm lost blockers. `bin/gstack-review-dispatch` closes both ends:
    from `scripts/resolvers/fix-check.ts`) and fills only declared slots: the
    literal diff base, the plan's `DIFF_CMD` excludes (with the base policy's
    selection added, [as the pass's readers get it](ship-policy.md#one-selection-every-reader)), stack, test framework,
-   learnings, checklist paths, the Red Team's merged findings and specialist count,
-   and the outside voice's branch diff. A section that lost an anchor or placeholder
-   refuses (`BRIEF_RENDER_FAILED`) instead of rendering something else, and so does
-   a slot the section leaves unfilled (every reader but fix-check and the outside voice).
-   That check runs before the findings and learnings go in, and they reach the reader
-   as written, so a finding that quotes `origin/<base>` neither fails the render nor
+   learnings, required checklists, the Red Team's merged findings and specialist count,
+   and the outside voice's branch diff. Required checklists are read at render time and
+   embedded inline under `## Required checklist: <name>` (with no off-checkout install
+   paths), so readers stay strictly inside the target repository's checkout boundary;
+   missing, non-file, unreadable, or empty checklists refuse (`BRIEF_RENDER_FAILED`).
+   A section that lost an anchor or placeholder refuses instead of rendering something
+   else, and so does a slot the section leaves unfilled (every reader but fix-check and
+   the outside voice). That check runs before the findings, learnings, and embedded
+   checklists go in, so text that quotes `origin/<base>` neither fails the render nor
    gets filled (GST-797).
 2. The dispatch program passes that file's content unchanged as the reader's
    prompt and runs `sent` on what it passed: a hash that differs from the rendered
@@ -1203,8 +1206,19 @@ ones, and the arm lost blockers. `bin/gstack-review-dispatch` closes both ends:
    A phantom finding costs a fold; a lost one costs the gate.
    A reply with no finding counts as a review only with the clean marker its own brief asks for: `NO FINDINGS` alone on a
    line for the specialists, the batched specialist, the targeted reader, the Red Team and fix-check, the `Recommendation:`
-   line for the outside voice, either for the native adversarial voice. Without one (a refusal, an empty reply, a reader
-   that never saw the diff) collect records `review: false`, prints `COLLECT_NOT_REVIEWED` and exits 1.
+   line for the outside voice, either for the native adversarial voice. For the `state-machines` specialist when one or more
+   state machines changed and every cell is covered with zero findings, output the matrix JSON record line(s) followed by
+   `NO FINDINGS` on its own closing line (`gstack-state-matrix check` accepts that trailing marker while still rejecting empty
+   bodies, `NO FINDINGS` alongside findings, and matrix gaps; `collect` and `verify` still require the clean marker and never
+   accept matrix JSON alone as a clean review). Without one (a refusal, an empty reply, a reader that never saw the diff)
+   collect records `review: false`, prints `COLLECT_NOT_REVIEWED` and exits 1.
+   The same applies when a reader reports a missing or unreadable required review input (`MISSING_REQUIRED_INPUT: <what>`,
+   `INCOMPLETE_REVIEW:`, `VERDICT: NOT_REVIEWED`, or prose stating that a required checklist, targeted brief, or branch diff
+   was missing, unreadable, outside the permitted checkout, or skipped): even alongside `NO FINDINGS` or partial findings,
+   `collect` merges nothing, records `review: false` and `incomplete_input`, marks the manifest reader `failed`, prints
+   `COLLECT_NOT_REVIEWED` with `missing_required_input=...`, and exits 1 (for the outside voice with zero findings, it
+   records `COLLECT_UNAVAILABLE` instead). `verify` independently re-checks unchanged output files so incomplete reads stay
+   `NOT_REVIEWED` / `NOT_COLLECTED` (`VERIFY: dirty`).
 <a id="verdict-line"></a>
 3a. **The verdict line (GST-2495).** Every blocking reader's brief (specialists, the batched specialist, the
    targeted reader, the Red Team, fix-check, the native adversarial voice and the outside voice; audit readers
@@ -1258,7 +1272,9 @@ ones, and the arm lost blockers. `bin/gstack-review-dispatch` closes both ends:
    as missing coverage (`COLLECT_UNAVAILABLE`); an empty reason or an output that holds findings is refused (exit 2), so a partial
    answer is collected normally and loses nothing. Verify prints its brief and output `UNAVAILABLE` and `unavailable=N` on the
    verdict line, and its coverage is logged `unavailable` in the review-log row; any other reader is refused (exit 2), because its
-   missing coverage leaves the review incomplete. Collect also records who read the outside voice (GST-4140): the model and
+   missing coverage leaves the review incomplete. A brief stopped intentionally before collection can be recorded with
+   `cancel --ledger <f> --role <role> [--name <n>] [--slice <i>/<k>] --reason <why>` (refused once any output is collected or while a prompt mismatch is open):
+   a valid cancel is terminal for that episode (`sent` and `collect` refuse until a replacement render, and any tampered post-cancel event keeps `verify` dirty); verify prints it `CANCELLED` (still dirty, never passing as a completed review, and counted in `cancelled=N`) until a later render of the same reader replaces it (`SUPERSEDED`), which must itself complete cleanly. Collect serializes per-ledger mutations and refuses a `--merged` path that differs from an earlier finding-bearing output in the same ledger, and records who read the outside voice (GST-4140): the model and
    provider from `--outside-model` and `--outside-provider`, or else from the reply's closing `OUTSIDE_STATUS:` line, the lane's
    model from `--native-model`, and each family from its model id. A read in the native model's family is `COLLECT_SAME_FAMILY`
    (exit 1, nothing merged), and a ledger that holds one anyway prints an `OUTSIDE <reader> SAME_FAMILY` row and is dirty. A reply
@@ -1302,7 +1318,7 @@ ones, and the arm lost blockers. `bin/gstack-review-dispatch` closes both ends:
    fix-check plan renders its reader from `--fix-list`, `--hunks`, `--tests` and `--callers`,
    `--audit-only` runs just the `--extras` readers (Step 14.5's docs audit), `--voices`
    keeps only the plan's voices for Step 11 on its own `--out` (it takes no `--extras`, and a
-   reviewer pass refuses to resume that manifest, GST-1368), and the fork
+   reviewer pass refuses to resume that manifest, GST-1368), `--ledger` when given must live inside `--out` beside `merged.jsonl` so a cross-directory ledger never splits `merged` paths across passes, and the fork
    point is found against `origin/<base>` first, as preflight does.
 7. Every brief, audit readers' included, opens with a fingerprint step and ends with a
    workspace paragraph naming the checkout the bins run in (GST-482): a reader on a shared
