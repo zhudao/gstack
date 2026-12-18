@@ -90,23 +90,30 @@ incomplete coverage, which blocks until the reviewer is rerun.
    for every reviewer (the gate scan and QA probes keep the whole candidate) and
    classifies with `--range-base`. Only a blocking finding in that range or in
    the diff is `fix`; every below-floor finding is a `note`.
-3. **Two rounds is the cap** (R51): a full pass is a round of this table, and
-   /gstack-ship plans no fix-check (GST-3562 A) and no [scoped pass](#scoped-pass)
+3. **Two rounds is the cap** under `review_cap_mode=fixed2` opt-out (R51); under
+   default `review_cap_mode=convergence` ([rounds per pull request](#rounds-per-pull-request)),
+   continuation past two rounds is convergence-gated on strictly falling unique
+   root causes and severity, stopping on non-convergence/churn, safety stops,
+   explicit caller limits, or explicit owner holds. A full pass is a round of
+   this table, and /gstack-ship plans no fix-check (GST-3562 A) and no [scoped pass](#scoped-pass)
    (GST-3562 part 3). Any code change after round 1, blocking, gate-class
-   or below the floor, gets a full round 2 on the range. After round 2 the run
-   finishes with its open notes listed in the PR body and receipt (an owner-ruled
-   note is closed and listed: [ruled notes](ship-policy.md#ruled-notes)), or stops for
-   the lane's Captain when a blocking finding is open, naming it (path, severity,
-   problem). The durable branch dispatch gate (`lib/branch-review-rounds.ts`)
-   mechanically refuses any third automated full review round before dispatch once
-   two rounds are recorded on the branch — across pre-PR restarts, fresh `--run`
-   IDs, and retries — emitting `PR_ROUND_CAP` / `HUMAN_DISPOSITION_REQUIRED`
-   instead of launching another full review. The cap limits fix rounds, not Step 11's voices: on gate
+   or below the floor, gets a full round 2 on the range. When the active policy
+   stops the loop (after round 2 under `fixed2`, or on non-convergence, safety
+   stop, explicit caller limit, or explicit owner hold under `convergence`), the
+   run finishes with its open notes listed in the PR body and receipt (an
+   owner-ruled note is closed and listed: [ruled notes](ship-policy.md#ruled-notes)),
+   or stops for the lane's Captain when a blocking finding is open, naming it
+   (path, severity, problem). Under `fixed2`, the durable branch dispatch gate
+   (`lib/branch-review-rounds.ts`) mechanically refuses any third automated full
+   review round before dispatch once two rounds are recorded on the branch —
+   across pre-PR restarts, fresh `--run` IDs, and retries — emitting
+   `PR_ROUND_CAP` / `HUMAN_DISPOSITION_REQUIRED` instead of launching another
+   full review. The cap limits fix rounds, not Step 11's voices: on gate
    class a stop waits for Step 11's adversarial, outside and targeted voices
    (`NEXT: voices`), so gate code never reaches "ship with open notes" without
    them (GST-967), and so does a loop that is done (HARN-92): a clean pass before
    Step 11 ran plans `NEXT: voices`, never `NEXT: done`, so the plan, Step 11's
-   `pass --voices` and the receipt agree that the head still owes them. The cap approves nothing. This two-round cap applies across every head,
+   `pass --voices` and the receipt agree that the head still owes them. The cap approves nothing. Round tracking applies across every head,
    pre-PR restart, fresh `--run` ID, and `/gstack-ship` run by taking the
    maximum of the durable branch round ledger and PR-body history ([rounds per
    pull request](#rounds-per-pull-request)).
@@ -143,6 +150,29 @@ only: it never carries a receipt and is not one of the two rounds. In the replay
 behind this rule ([prereg](evals/pr-round-count-prereg.md)), a diff-only re-check
 caught 22 of 24 planted faults but none of 8 real faults that full rounds had
 caught on another crew's PRs.
+
+<a id="review-cap-mode-switches"></a>
+#### Restoring the two-round cap: switches and precedence
+
+Every live CLI entrypoint (`gstack-review-plan`, `gstack-review-dispatch`,
+`gstack-ship-receipt`, and `gstack-breaker`) resolves the active review cap mode
+through `resolveReviewCapMode()` in `lib/review-convergence-bridge.ts` in strict
+top-to-bottom precedence. The first matching rule wins:
+
+| Precedence | Switch | Values restoring `fixed2` (`fix_round=0/2`) | Notes |
+|---|---|---|---|
+| 1 | `GSTACK_REVIEW_CONVERGENCE_ROLLBACK` | `1`, `true`, `yes` (case-insensitive, trimmed) | Highest priority (`env:rollback`, `rollbackActive=true`). Overrides every lower switch, including `GSTACK_REVIEW_CAP_MODE=convergence` and `config.yaml`. |
+| 2 | `GSTACK_CONVERGENCE_DISABLED` | `1`, `true`, `yes` (case-insensitive, trimmed) | Overrides `GSTACK_REVIEW_CONVERGENCE_PILOT`, `GSTACK_REVIEW_CAP_MODE`, and `config.yaml` (`env:disabled`). |
+| 3 | `GSTACK_REVIEW_CONVERGENCE_PILOT` | `0`, `false`, `off`, `no` (case-insensitive, trimmed) | Overrides `GSTACK_REVIEW_CAP_MODE` and `config.yaml` (`env:pilot_off`). Truthy values (`1`, `true`) do not override lower `fixed2` settings. |
+| 4 | `GSTACK_REVIEW_CAP_MODE` | `fixed2`, or any non-empty value other than `convergence` | Overrides `config.yaml`. `convergence` selects `env:convergence` (`fix_round=0/unbounded`) even when `config.yaml` holds `fixed2`; unrecognized non-empty values fail closed to `fixed2` (`env:invalid_fail_closed`). |
+| 5 | `<state root>/config.yaml` `review_cap_mode` | `fixed2`, or unreadable/symlink/>1 MiB/unrecognized value | Managed via `bin/gstack-config set review_cap_mode fixed2\|convergence` (which rejects other values). Hand-edited invalid or unreadable files fail closed to `fixed2` (`config:invalid_fail_closed`). |
+| 6 | Default (all unset/absent) | — | Resolves to `convergence` (`default_on`, `fix_round=0/unbounded`). |
+
+Two narrower scopes also enforce a finite cap without changing global config:
+- **Per-run circuit breaker flag:** `gstack-breaker init --max-fix-rounds 2` sets `fix_round=0/2` for that breaker run even under `convergence`. When any `fixed2` or rollback switch above is active, `effectiveMaxFixRounds()` in `lib/breaker.ts` clamps to `min(--max-fix-rounds, 2)` so a higher flag cannot exceed two rounds.
+- **Per-branch persisted convergence state:** `<state root>/projects/<slug>/review-convergence/<branchKey>.json` (`pilot_config.rollback_state.active=true`, `pilot_config.review_cap_mode="fixed2"`, `pilot_config.pilot_enabled=false`, finite `pilot_config.max_rounds`, or corrupt/symlink/oversize state) is evaluated fail-closed by branch convergence gates after `resolveReviewCapMode()` and halts continuation on that branch without altering `gstack-breaker` defaults.
+
+Pure evaluator helpers in `lib/review-convergence.ts` inspect only environment variables: `isConvergencePilotEnabled()` inspects `GSTACK_CONVERGENCE_DISABLED`, `GSTACK_REVIEW_CONVERGENCE_PILOT`, and `GSTACK_REVIEW_CAP_MODE`, `isRollbackEnvActive()` inspects `GSTACK_REVIEW_CONVERGENCE_ROLLBACK`, and `buildPilotPolicyConfig()` combines all four; CLI tools always resolve through `resolveReviewCapMode()` so `config.yaml` and fail-closed validation apply uniformly.
 
 1. **Count.** `gstack-ship-receipt history --pr <n>` adds up the rounds the PR
    body records (full and scoped passes; a fix-check is no round and shows as
@@ -771,10 +801,13 @@ the specialists, audits and watchers at the host default too
 - Standard reads thresholds on runtime lines, not the whole diff, so a test-heavy
   diff with few runtime lines dispatches fewer specialists.
 - R51: size never raises the depth; non-risky code is light at any size, and a risk
-  class makes it full. Two rounds is the hard cap: the durable branch round ledger
-  mechanically refuses any third automated full dispatch (`PR_ROUND_CAP`) and
-  escalates for Captain/human disposition, while a light pass whose below-floor
-  fixes change no runtime lines is done.
+  class makes it full. Under default `review_cap_mode=convergence`, automated
+  rounds continue while unique root causes and severity fall and stop on
+  non-convergence/churn, safety stops, explicit caller limits, or explicit owner
+  holds; under `fixed2` opt-out, the durable branch round ledger mechanically
+  refuses any third automated full dispatch (`PR_ROUND_CAP`) and escalates for
+  Captain/human disposition, while a light pass whose below-floor fixes change
+  no runtime lines is done.
 - A JSON, CSV, TSV or raster data file no code names is docs, not runtime (GSTA-167
   part 4a). A binary image no code names is no longer a `binary_code_path` error
   that forces full depth; one that code names still is.
@@ -1261,15 +1294,15 @@ and a later reader agree on what was flagged:
 <a id="porting-a-contributors-work"></a>
 ## Crediting a contributor's lines
 
-Outside PRs, other than docs-only PRs for people, are rewritten from main rather than
-ported ([CONTRIBUTING.md](../CONTRIBUTING.md#how-a-contributors-pr-lands)). When a rewrite
-carries a contributor's lines over unchanged, the commit that carries them credits them.
-Pass the contributor's PR commits as the range, fetched as a ref and never checked out
-(`git fetch origin +pull/<n>/head:refs/contrib/<n>`, then `origin/<base>..refs/contrib/<n>`;
-the `+` lets a re-fetch follow a force-push): the default range holds only the rewrite's
-own commits and finds no co-author. A fork's commits can name any author, so list the
-range first and `--exclude <email>` every author whose lines the commit does not carry
-before adding `--message`.
+Every outside PR — including documentation-only and typo PRs — is treated as untrusted text
+reference and rebuilt independently from `origin/main` rather than fetched, checked out, or
+merged directly ([CONTRIBUTING.md](../CONTRIBUTING.md#how-a-contributors-pr-lands)); any
+exception requires explicit review and approval from an authorized human maintainer. Clean-room
+rebuilds credit contributors by `@handle` in the PR body and changelog without fetching
+external fork branches. When porting or squashing trusted internal commits that carry another
+author's lines over unchanged, `gstack-coauthor-trailers` extracts their `Co-authored-by:`
+trailers from that internal commit range (list the range first and `--exclude <email>` any
+author whose lines the commit does not carry before adding `--message`).
 `gstack-coauthor-trailers [<range> | --base <ref>] [--message <file>]
 [--exclude <email>]...` lists every distinct author of the range's commits
 (default `origin/<base>..HEAD`) other than the checkout's own committer

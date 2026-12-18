@@ -10,10 +10,12 @@
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { types as utilTypes } from 'node:util';
 import type { Env } from './approval-record';
 import { ghSpawnSync } from './gh-poll';
 import { detectGitHost, parseRemoteUrl } from './git-host';
 import { isOpenFinding } from './headless-artifacts';
+import { guardBranchLedgerWrite, isAuthoritativeForChannel, isLabOriginatedRecord } from './lab-provenance';
 import { resolveAuthoritativeRowFindings } from './review-convergence-approvals';
 import { isVerifiedOutsideDeferred, prOutsideDiffChecker } from './review-outside-defer';
 import { isAttemptScopedStopReason, isHardPermanentStopLock, isPermanentConvergenceStop, isTransientOrReversibleStop } from './review-convergence-types';
@@ -21,7 +23,10 @@ import { isReceiptStopPermanentWithLedger, type LocalStopMatchLike } from './rev
 import { splitAgentNotes, withAgentNotes } from './agent-notes';
 import { prExternalPriorRounds, type PrPriorTotals } from './pr-review-history';
 import { extractReceipt, receiptRun, receiptRuns, runId, sameRun, type ReceiptRun } from './ship-receipt';
+import { defaultBaseBranch, isOfflineEnv } from './default-base';
+import { atomicWriteSync } from './fs-atomic';
 import { spawnSync } from './spawn-sync';
+import { withFileLock } from './spend-ledger';
 import { resolveStateRoot } from './state-root';
 
 export const START_UUID = /^[0-9a-f-]{36}$/i;
@@ -55,12 +60,25 @@ export function findingBlocks(f: Record<string, any>): boolean {
   return isRank4(f.severity) && String(f.stated?.blocks ?? '').toLowerCase() !== 'no';
 }
 
-export function makeLazyOutsideDiff(cwd?: string, base?: string): ((p: string) => boolean) | undefined {
+export function makeLazyOutsideDiff(cwd?: string, base?: string, env?: Env): ((p: string) => boolean) | undefined {
   if (!cwd) return undefined;
   let loaded = false;
   let fn: ((p: string) => boolean) | undefined;
   return (p: string) => {
-    if (!loaded) { loaded = true; fn = prOutsideDiffChecker(cwd, base || 'main'); }
+    if (!loaded) {
+      loaded = true;
+      const explicit = base?.trim();
+      if (explicit) {
+        fn = prOutsideDiffChecker(cwd, explicit);
+      } else {
+        const found = defaultBaseBranch(cwd, ['origin'], { ...(env ?? process.env), GSTACK_OFFLINE: '1' });
+        if (found.branch && (!found.skipped || found.skipped.branch === found.branch)) {
+          fn = prOutsideDiffChecker(cwd, `origin/${found.branch}`);
+        } else if (!found.skipped) {
+          fn = prOutsideDiffChecker(cwd, 'main');
+        }
+      }
+    }
     return fn ? fn(p) : false;
   };
 }
@@ -131,14 +149,131 @@ export function withPriorPlanArgs(planArgs: readonly string[], priorRounds: numb
   return out;
 }
 
-export function readLedgerFileJson<T extends { v: 1; branch: string; slug: string; updated_at: string; rounds: unknown[]; stops: unknown[]; voice_slots?: unknown[]; external_prior_rounds?: number; external_prior_full?: number; external_prior_stop_locked?: true; external_prior_hard_stop_locked?: boolean }>(
+export interface BranchLedgerFileBase {
+  v: 1;
+  branch: string;
+  slug: string;
+  updated_at: string;
+  rounds: unknown[];
+  stops: unknown[];
+  voice_slots?: unknown[];
+  external_prior_rounds?: number;
+  external_prior_full?: number;
+  external_prior_stop_locked?: true;
+  external_prior_hard_stop_locked?: boolean;
+}
+
+export interface LedgerLockOptions {
+  timeoutMs?: number;
+  staleMs?: number;
+}
+
+const heldLedgerLocks = new Set<string>();
+
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return (typeof value === 'object' || typeof value === 'function')
+    && value !== null
+    && typeof (value as { then?: unknown }).then === 'function';
+}
+
+function validateLockOptions(lockOpts?: LedgerLockOptions): void {
+  if (lockOpts?.timeoutMs !== undefined && (!Number.isFinite(lockOpts.timeoutMs) || lockOpts.timeoutMs < 0)) {
+    throw new RangeError(`invalid ledger lock timeoutMs: ${String(lockOpts.timeoutMs)}`);
+  }
+  if (lockOpts?.staleMs !== undefined && (!Number.isFinite(lockOpts.staleMs) || lockOpts.staleMs < 0)) {
+    throw new RangeError(`invalid ledger lock staleMs: ${String(lockOpts.staleMs)}`);
+  }
+}
+
+function runSyncLockCallback<T>(fn: () => T, label: string): T {
+  const result = fn();
+  if (isThenable(result)) {
+    if (result instanceof Promise) result.catch(() => {});
+    throw new TypeError(`${label} callback must be synchronous`);
+  }
+  return result;
+}
+
+function resolveLedgerDirSync(rawDir: string): string {
+  const root = path.parse(rawDir).root;
+  const sepRe = process.platform === 'win32' ? /[\\/]+/ : /\/+/;
+  const rest = root ? rawDir.slice(root.length) : rawDir;
+  let cur = root || fs.realpathSync.native(process.cwd());
+  for (const seg of rest.split(sepRe)) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      cur = path.dirname(fs.realpathSync.native(cur));
+      continue;
+    }
+    cur = path.join(cur, seg);
+    let st: fs.Stats | null = null;
+    try {
+      st = fs.lstatSync(cur);
+    } catch (err: any) {
+      if (err?.code === 'ENOENT') continue;
+      throw err;
+    }
+    if (st.isSymbolicLink()) {
+      cur = fs.realpathSync.native(cur);
+    }
+  }
+  fs.mkdirSync(cur, { recursive: true, mode: 0o700 });
+  return fs.realpathSync.native(cur);
+}
+
+function withResolvedLedgerLock<T>(
+  file: string,
+  fn: (resolvedFile: string) => T,
+  label: string,
+  lockOpts?: LedgerLockOptions,
+): T {
+  if (!file || !file.trim()) {
+    throw new Error('branch review round ledger path must be non-empty');
+  }
+  const base = path.basename(file);
+  if (!base || base === '.' || base === '..') {
+    throw new Error(`invalid branch review round ledger path: ${file}`);
+  }
+  validateLockOptions(lockOpts);
+  const target = path.join(resolveLedgerDirSync(path.dirname(file)), base);
+  const mapKey = process.platform === 'win32' ? target.toLowerCase() : target;
+  if (heldLedgerLocks.has(mapKey)) {
+    return runSyncLockCallback(() => fn(target), label);
+  }
+  return withFileLock(target, () => {
+    heldLedgerLocks.add(mapKey);
+    try {
+      return runSyncLockCallback(() => fn(target), label);
+    } finally {
+      heldLedgerLocks.delete(mapKey);
+    }
+  }, lockOpts);
+}
+
+export function withLedgerFileLock<T>(
+  file: string,
+  fn: () => T,
+  lockOpts?: LedgerLockOptions,
+): T {
+  if (utilTypes.isAsyncFunction(fn)) {
+    throw new TypeError('withLedgerFileLock callback must be synchronous');
+  }
+  return withResolvedLedgerLock(file, () => fn(), 'withLedgerFileLock', lockOpts);
+}
+
+export function readLedgerFileJson<T extends BranchLedgerFileBase>(
   file: string,
   branch: string,
   slug: string,
 ): T {
   const empty = (): T => ({ v: 1, branch, slug, updated_at: new Date().toISOString(), rounds: [], stops: [] }) as unknown as T;
-  if (!fs.existsSync(file)) return empty();
-  const raw = fs.readFileSync(file, 'utf8').trim();
+  let raw: string;
+  try {
+    raw = fs.readFileSync(file, 'utf8').trim();
+  } catch (err: any) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') return empty();
+    throw err;
+  }
   if (!raw) return empty();
   const parsed = JSON.parse(raw) as Partial<T>;
   if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.rounds) || !Array.isArray(parsed.stops)) {
@@ -159,12 +294,55 @@ export function readLedgerFileJson<T extends { v: 1; branch: string; slug: strin
   } as unknown as T;
 }
 
-export function writeLedgerFileJson(file: string, ledger: { updated_at: string }): void {
+function writeLedgerFileJsonUnlocked<
+  T extends { updated_at: string; v?: unknown; rounds?: unknown[]; stops?: unknown[]; external_prior_stop_locked?: unknown },
+>(
+  file: string,
+  ledger: T,
+  env: Env = process.env,
+): void {
+  guardBranchLedgerWrite(file, ledger, env);
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   ledger.updated_at = new Date().toISOString();
-  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(ledger, null, 2) + '\n', { mode: 0o600 });
-  fs.renameSync(tmp, file);
+  atomicWriteSync(file, JSON.stringify(ledger, null, 2) + '\n', { mode: 0o600 });
+}
+
+export function writeLedgerFileJson<
+  T extends { updated_at: string; v?: unknown; rounds?: unknown[]; stops?: unknown[]; external_prior_stop_locked?: unknown },
+>(
+  file: string,
+  ledger: T,
+  env: Env = process.env,
+  lockOpts?: LedgerLockOptions,
+): void {
+  validateLockOptions(lockOpts);
+  if (ledger.v !== 1) {
+    guardBranchLedgerWrite(file, ledger, env);
+  }
+  withResolvedLedgerLock(file, (target) => {
+    writeLedgerFileJsonUnlocked(target, ledger, env);
+  }, 'writeLedgerFileJson', lockOpts);
+}
+
+export function updateLedgerFileJson<T extends BranchLedgerFileBase>(
+  file: string,
+  branch: string,
+  slug: string,
+  mutate: (ledger: T) => boolean | void,
+  env: Env = process.env,
+  lockOpts?: LedgerLockOptions,
+): T {
+  if (utilTypes.isAsyncFunction(mutate)) {
+    throw new TypeError('updateLedgerFileJson callback must be synchronous');
+  }
+  return withResolvedLedgerLock(file, (target) => {
+    const ledger = readLedgerFileJson<T>(target, branch, slug);
+    const shouldWrite = runSyncLockCallback(() => mutate(ledger), 'updateLedgerFileJson');
+    if (shouldWrite !== false) {
+      writeLedgerFileJsonUnlocked(target, ledger, env);
+    }
+    return ledger;
+  }, 'updateLedgerFileJson', lockOpts);
 }
 
 export function parsePlanHistoryArgs(args: readonly string[]): { priorRounds: number; priorFull: number; pass: number; last: 'none' | 'full'; blockingOpen: boolean } {
@@ -300,10 +478,10 @@ function reviewCoversVoice(cov: CoveringReviewEntry, v: ParsedVoiceRow): boolean
 
 export function readShipReviewRows(
   reviewLogPath: string,
-  opts: { dispatchedCommits?: ReadonlySet<string>; dispatchedTrees?: ReadonlySet<string>; stateRoot?: string; cwd?: string; base?: string } = {},
+  opts: { dispatchedCommits?: ReadonlySet<string>; dispatchedTrees?: ReadonlySet<string>; stateRoot?: string; cwd?: string; base?: string; env?: Env } = {},
 ): Record<string, any>[] {
   const findingsCtx = opts.stateRoot && opts.cwd ? { stateRoot: opts.stateRoot, cwd: opts.cwd } : undefined;
-  const outsideDiff = makeLazyOutsideDiff(opts.cwd, opts.base);
+  const outsideDiff = makeLazyOutsideDiff(opts.cwd, opts.base, opts.env);
   if (!fs.existsSync(reviewLogPath)) return [];
   let text = '';
   try { text = fs.readFileSync(reviewLogPath, 'utf8'); } catch { return []; }
@@ -311,7 +489,26 @@ export function readShipReviewRows(
   const coveringReviews = new Map<string, CoveringReviewEntry>();
   const shipReviewCommits = new Set<string>();
   const shipReviewTrees = new Set<string>();
-  const hasDispatched = Boolean((opts.dispatchedCommits && opts.dispatchedCommits.size > 0) || (opts.dispatchedTrees && opts.dispatchedTrees.size > 0));
+  const hasDispatchedFor = (chanPrefix: string): boolean => {
+    const sets = [opts.dispatchedCommits, opts.dispatchedTrees];
+    for (const s of sets) {
+      if (!s || s.size === 0) continue;
+      for (const entry of s) {
+        if (entry.startsWith('lab:') || entry.startsWith('stable:')) {
+          if (entry.startsWith(chanPrefix)) return true;
+        } else {
+          // Direct unit-test callers may pass unprefixed hashes (stable channel default).
+          if (chanPrefix === 'stable:') return true;
+        }
+      }
+    }
+    return false;
+  };
+  const matchesDispatchedSet = (chanPrefix: string, commit: string, tree: string, startWtree: string): boolean => {
+    const hasC = (v: string) => Boolean(opts.dispatchedCommits?.has(chanPrefix + v) || (chanPrefix === 'stable:' && opts.dispatchedCommits?.has(v)));
+    const hasT = (v: string) => Boolean(v && (opts.dispatchedTrees?.has(chanPrefix + v) || (chanPrefix === 'stable:' && opts.dispatchedTrees?.has(v))));
+    return hasC(commit) || hasC(commit.slice(0, 7)) || hasT(tree) || hasT(startWtree);
+  };
   const legacyReviewCandidates: Array<{ idx: number; row: Record<string, any>; key: string; commit: string; commitTree: string; tree: string; startWtree: string; endWtree: string; rowPass?: number; incompleteOrStopped: boolean; movedCommit: boolean }> = [];
   const voiceRows: ParsedVoiceRow[] = [];
   const rawLines = text.split('\n');
@@ -341,18 +538,20 @@ export function readShipReviewRows(
       const bindingState = typeof r.review_binding?.state === 'string' ? r.review_binding.state.trim().toLowerCase() : '';
       const movedCommit = bindingState === 'changed' && !!startWtree && !!commitTree && startWtree !== commitTree;
       const incompleteOrStopped = rawStatus0 === 'stopped' || r.completed === false;
-      const key = JSON.stringify([r.pass ?? null, commit, startWtree, r.status_source ?? null, r.findings_file ?? null, r.findings_sha256 ?? null, rawStatus0, typeof r.findings === 'number' ? r.findings : (Array.isArray(r.findings) ? r.findings : []).map((f: any) => (f && typeof f === 'object' ? (findingId(f) || JSON.stringify(f)) : '')).sort()]);
+      const key = JSON.stringify([r.pass ?? null, commit, startWtree, r.status_source ?? null, r.findings_file ?? null, r.findings_sha256 ?? null, rawStatus0, isLabOriginatedRecord(r), typeof r.findings === 'number' ? r.findings : (Array.isArray(r.findings) ? r.findings : []).map((f: any) => (f && typeof f === 'object' ? (findingId(f) || JSON.stringify(f)) : '')).sort()]);
+      const rowChanPrefix = isLabOriginatedRecord(r) ? 'lab:' : 'stable:';
       if (!isShipVia) {
-        const matchesDispatched = Boolean(opts.dispatchedCommits?.has(commit) || opts.dispatchedCommits?.has(commit.slice(0, 7)) || (!!tree && opts.dispatchedTrees?.has(tree)) || (!!startWtree && opts.dispatchedTrees?.has(startWtree)));
-        if (matchesDispatched || r.via === null || (!hasDispatched && typeof r.findings === 'number' && r.findings > 0)) {
+        const matchesDispatched = matchesDispatchedSet(rowChanPrefix, commit, tree, startWtree);
+        if (matchesDispatched || r.via === null || (!hasDispatchedFor(rowChanPrefix) && typeof r.findings === 'number' && r.findings > 0)) {
           legacyReviewCandidates.push({ idx: lineIdx, row: r, key, commit, commitTree, tree, startWtree, endWtree, rowPass, incompleteOrStopped, movedCommit });
         }
         continue;
       }
-      shipReviewCommits.add(commit);
-      shipReviewCommits.add(commit.slice(0, 7));
-      if (commitTree || tree) shipReviewTrees.add(commitTree || tree);
-      if (startWtree) shipReviewTrees.add(startWtree);
+      const chanPrefix = isLabOriginatedRecord(r) ? 'lab:' : 'stable:';
+      shipReviewCommits.add(chanPrefix + commit);
+      shipReviewCommits.add(chanPrefix + commit.slice(0, 7));
+      if (commitTree || tree) shipReviewTrees.add(chanPrefix + (commitTree || tree));
+      if (startWtree) shipReviewTrees.add(chanPrefix + startWtree);
       if (deduped.has(key)) {
         deduped.delete(key);
         coveringReviews.delete(key);
@@ -364,12 +563,8 @@ export function readShipReviewRows(
     } else if (r.skill === 'codex-review') {
       voiceRows.push({ row: r, commit, tree, startWtree, endWtree, pass: rowPass, standaloneEligible: true });
     } else if (r.skill === 'adversarial-review' || r.skill === 'edge-case-audit') {
-      const dispatched = Boolean(
-        opts.dispatchedCommits?.has(commit)
-        || opts.dispatchedCommits?.has(commit.slice(0, 7))
-        || (!!tree && opts.dispatchedTrees?.has(tree))
-        || (!!startWtree && opts.dispatchedTrees?.has(startWtree)),
-      );
+      const voiceChanPrefix = isLabOriginatedRecord(r) ? 'lab:' : 'stable:';
+      const dispatched = matchesDispatchedSet(voiceChanPrefix, commit, tree, startWtree);
       voiceRows.push({
         row: r, commit, tree, startWtree, endWtree, pass: rowPass,
         standaloneEligible: dispatched || hasExecutedShipVoiceProvenance(r),
@@ -377,7 +572,8 @@ export function readShipReviewRows(
     }
   }
   for (const cand of legacyReviewCandidates) {
-    if (shipReviewCommits.has(cand.commit) || shipReviewCommits.has(cand.commit.slice(0, 7)) || (cand.tree && shipReviewTrees.has(cand.tree)) || (cand.startWtree && shipReviewTrees.has(cand.startWtree))) continue;
+    const chanPrefix = isLabOriginatedRecord(cand.row) ? 'lab:' : 'stable:';
+    if (shipReviewCommits.has(chanPrefix + cand.commit) || shipReviewCommits.has(chanPrefix + cand.commit.slice(0, 7)) || (cand.tree && shipReviewTrees.has(chanPrefix + cand.tree)) || (cand.startWtree && shipReviewTrees.has(chanPrefix + cand.startWtree))) continue;
     if (deduped.has(cand.key)) { deduped.delete(cand.key); coveringReviews.delete(cand.key); }
     deduped.set(cand.key, { idx: cand.idx, row: cand.row });
     if (!cand.incompleteOrStopped && !cand.movedCommit) {
@@ -391,10 +587,11 @@ export function readShipReviewRows(
   const mergedVoiceAnonBlocking = new Set<string>();
   const voiceGroups = new Map<string, Record<string, any>[]>();
   for (const v of voiceRows) {
+    const sameChan = (c: CoveringReviewEntry) => isLabOriginatedRecord(deduped.get(c.key)?.row) === isLabOriginatedRecord(v.row);
     const cov = (v.pass !== undefined
-      ? coveringList.findLast(c => c.pass === v.pass && reviewCoversVoice(c, v))
+      ? coveringList.findLast(c => c.pass === v.pass && sameChan(c) && reviewCoversVoice(c, v))
       : undefined)
-      ?? coveringList.findLast(c => reviewCoversVoice(c, v));
+      ?? coveringList.findLast(c => sameChan(c) && reviewCoversVoice(c, v));
     if (cov) {
       const rawCov = deduped.get(cov.key)?.row;
       const covEff = rawCov ? resolveRowFindingsIfDerived(rawCov, findingsCtx).row : undefined;
@@ -417,7 +614,7 @@ export function readShipReviewRows(
       continue;
     }
     if (!v.standaloneEligible) continue;
-    const baseKey = v.tree || v.commit.slice(0, 12);
+    const baseKey = `${isLabOriginatedRecord(v.row) ? 'lab' : 'stable'}:${v.tree || v.commit.slice(0, 12)}`;
     let gKey = baseKey;
     const existingGroup = voiceGroups.get(baseKey);
     if (existingGroup && v.pass !== undefined) {
@@ -476,6 +673,7 @@ export function hasVoiceRowAt(
   rev: { head: string; tree: string },
   resolveCommitFn: (commit: string) => { head: string; tree: string },
   afterMs?: number,
+  env: Env = process.env,
 ): boolean {
   if (!fs.existsSync(reviewLogPath)) return false;
   let text = '';
@@ -484,7 +682,7 @@ export function hasVoiceRowAt(
     if (!line.trim()) continue;
     let r: Record<string, any>;
     try { r = JSON.parse(line); } catch { continue; }
-    if (!r || typeof r !== 'object' || Array.isArray(r) || r.via !== 'ship' || !VOICE_START_SKILLS.has(String(r.skill ?? ''))) continue;
+    if (!r || typeof r !== 'object' || Array.isArray(r) || r.via !== 'ship' || !VOICE_START_SKILLS.has(String(r.skill ?? '')) || !isAuthoritativeForChannel(r, env)) continue;
     if (afterMs !== undefined && Number.isFinite(afterMs)) {
       const rowMs = Date.parse(String(r.timestamp ?? r.review_binding?.started_at ?? ''));
       if (Number.isFinite(rowMs) && rowMs < afterMs) continue;
@@ -502,17 +700,18 @@ export function readVoiceOpenBlockersAt(
   rev: { head: string; tree: string },
   resolveCommitFn: (commit: string) => { head: string; tree: string },
   findingsCtx?: { stateRoot: string; cwd: string; base?: string },
+  env: Env = process.env,
 ): string[] {
   if (!fs.existsSync(reviewLogPath)) return [];
   let text = '';
   try { text = fs.readFileSync(reviewLogPath, 'utf8'); } catch { return []; }
-  const outsideDiff = makeLazyOutsideDiff(findingsCtx?.cwd, findingsCtx?.base);
+  const outsideDiff = makeLazyOutsideDiff(findingsCtx?.cwd, findingsCtx?.base, env);
   const out = new Set<string>();
   for (const line of text.split('\n')) {
     if (!line.trim()) continue;
     let r: Record<string, any>;
     try { r = JSON.parse(line); } catch { continue; }
-    if (!r || typeof r !== 'object' || Array.isArray(r) || r.via !== 'ship' || !VOICE_START_SKILLS.has(String(r.skill ?? ''))) continue;
+    if (!r || typeof r !== 'object' || Array.isArray(r) || r.via !== 'ship' || !VOICE_START_SKILLS.has(String(r.skill ?? '')) || !isAuthoritativeForChannel(r, env)) continue;
     const rawCommit = typeof r.commit_full === 'string' && SHA40_RE.test(r.commit_full) ? r.commit_full : String(r.commit ?? '');
     if (!rawCommit) continue;
     const { head, tree } = resolveCommitFn(rawCommit);
@@ -529,16 +728,17 @@ export function hasUnlocatedVoiceBlockerAt(
   rev: { head: string; tree: string },
   resolveCommitFn: (commit: string) => { head: string; tree: string },
   findingsCtx?: { stateRoot: string; cwd: string; base?: string },
+  env: Env = process.env,
 ): boolean {
   if (!fs.existsSync(reviewLogPath)) return false;
   let text = '';
   try { text = fs.readFileSync(reviewLogPath, 'utf8'); } catch { return false; }
-  const outsideDiff = makeLazyOutsideDiff(findingsCtx?.cwd, findingsCtx?.base);
+  const outsideDiff = makeLazyOutsideDiff(findingsCtx?.cwd, findingsCtx?.base, env);
   for (const line of text.split('\n')) {
     if (!line.trim()) continue;
     let r: Record<string, any>;
     try { r = JSON.parse(line); } catch { continue; }
-    if (!r || typeof r !== 'object' || Array.isArray(r) || r.via !== 'ship' || !VOICE_START_SKILLS.has(String(r.skill ?? ''))) continue;
+    if (!r || typeof r !== 'object' || Array.isArray(r) || r.via !== 'ship' || !VOICE_START_SKILLS.has(String(r.skill ?? '')) || !isAuthoritativeForChannel(r, env)) continue;
     const rawCommit = typeof r.commit_full === 'string' && SHA40_RE.test(r.commit_full) ? r.commit_full : String(r.commit ?? '');
     if (!rawCommit) continue;
     const { head, tree } = resolveCommitFn(rawCommit);
@@ -670,8 +870,9 @@ export function isSupersededCapRefusal(
   state: {
     rounds: number;
     cap: number;
-    records: readonly { source: string; voices_only?: true; read_only?: true; status?: string; completed_at?: string; head: string; tree: string; started_at: string }[];
+    records: readonly { source: string; voices_only?: true; read_only?: true; status?: string; completed_at?: string; head: string; tree: string; started_at: string; tool_channel?: 'stable' | 'lab' }[];
   },
+  env: Env = process.env,
 ): boolean {
   if (stop.source !== 'cap-refusal') return false;
   if (isPermanentConvergenceStop(stop)) return false;
@@ -683,6 +884,7 @@ export function isSupersededCapRefusal(
   if (!Number.isFinite(stopMs)) return false;
   return state.records.some(r => {
     if (r.source !== 'dispatch' || r.voices_only) return false;
+    if (!isAuthoritativeForChannel(r, env)) return false;
     if (r.head !== rev.head || r.tree !== rev.tree) return false;
     const mustBeCompleted = Boolean(r.read_only) || isReversibleOrAttempt;
     if (mustBeCompleted && (!r.completed_at || (r.status !== 'clean' && r.status !== 'issues_found'))) return false;
@@ -754,12 +956,14 @@ export function readUnconsumedStarts(
   try { files = fs.readdirSync(startsDir).sort(); } catch { return []; }
   const out: UnconsumedReviewStart[] = [];
   for (const name of files) {
-    if (!name.endsWith('.json')) continue;
-    const token = name.slice(0, -5);
-    if (!START_UUID.test(token) || boundTokens.has(token)) continue;
+    const suffix = name.endsWith('.aborting.json') ? '.aborting.json' : name.endsWith('.json') ? '.json' : '';
+    if (!suffix) continue;
+    const token = name.slice(0, -suffix.length);
+    if (!START_UUID.test(token) || (suffix === '.json' && boundTokens.has(token))) continue;
     const full = path.join(startsDir, name);
     try {
       const parsed = JSON.parse(fs.readFileSync(full, 'utf8')) as Record<string, unknown>;
+      if (!isAuthoritativeForChannel(parsed, env)) continue;
       const skill = typeof parsed.skill === 'string' ? parsed.skill : '';
       const branch = typeof parsed.branch === 'string' ? parsed.branch : '';
       const repo = typeof parsed.repo === 'string' && parsed.repo ? parsed.repo : undefined;
@@ -804,7 +1008,7 @@ export function isInFlightPass1Start(
   if ((opts.pass ?? 0) !== 0 || (opts.last && opts.last !== 'none')) return false;
   if (unconsumedStarts.length !== 1) return false;
   const s = unconsumedStarts[0]!;
-  return s.skill === 'review' && s.wtree === currentWtree;
+  return s.skill === 'review' && s.wtree === currentWtree && !s.file.endsWith('.aborting.json');
 }
 
 export function matchesOriginalInterruptedManifest(
@@ -837,7 +1041,7 @@ export function matchesOriginalInterruptedManifest(
       .filter((v): v is string => typeof v === 'string' && START_UUID.test(v.trim()))
       .map(v => v.trim()),
   );
-  return unconsumedStarts.every(s => manifestTokens.has(s.token));
+  return unconsumedStarts.every(s => !s.file.endsWith('.aborting.json') && manifestTokens.has(s.token));
 }
 
 export interface EvidenceFormatInput {
@@ -1005,7 +1209,16 @@ export function discoverOpenPrHistory(
   if (detectGitHost(cwd).host !== 'github') return null;
   const br = spawnSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd, encoding: 'utf8', timeout: 10_000, env: gitEnv });
   const branch = String(br.stdout ?? '').trim();
-  if (br.status !== 0 || !branch || branch === 'HEAD' || branch === base) return null;
+  const rawBase = base.trim();
+  const hadOrigin = rawBase.startsWith('origin/');
+  const bareBase = hadOrigin ? rawBase.slice('origin/'.length) : rawBase;
+  if (br.status !== 0 || !branch || branch === 'HEAD' || branch === bareBase) return null;
+  if (isOfflineEnv(env)) {
+    return {
+      priorRounds: 0, priorFull: 0, unmatchedRounds: 0, unmatchedFull: 0,
+      prNumber: null, hasStopLock: false, hostedError: 'GSTACK_OFFLINE is set',
+    };
+  }
 
   const pr = ghSpawnSync(
     ['pr', 'list', '--head', branch, '--state', 'all', '--limit', '20', '--json', 'number,state,body,isCrossRepository'],
@@ -1060,9 +1273,9 @@ export function discoverOpenPrHistory(
     return b.number - a.number;
   });
 
-  const baseRef = spawnSync('git', ['rev-parse', '--verify', '--quiet', `origin/${base}^{commit}`], { cwd, encoding: 'utf8', timeout: 10_000, env: gitEnv }).status === 0
-    ? `origin/${base}`
-    : (spawnSync('git', ['rev-parse', '--verify', '--quiet', `${base}^{commit}`], { cwd, encoding: 'utf8', timeout: 10_000, env: gitEnv }).status === 0 ? base : null);
+  const baseRef = bareBase && spawnSync('git', ['rev-parse', '--verify', '--quiet', '--end-of-options', `refs/remotes/origin/${bareBase}^{commit}`], { cwd, encoding: 'utf8', timeout: 10_000, env: gitEnv }).status === 0
+    ? `refs/remotes/origin/${bareBase}`
+    : (!hadOrigin && bareBase && spawnSync('git', ['rev-parse', '--verify', '--quiet', '--end-of-options', `refs/heads/${bareBase}^{commit}`], { cwd, encoding: 'utf8', timeout: 10_000, env: gitEnv }).status === 0 ? `refs/heads/${bareBase}` : null);
   const isHistoricalClosedBody = (body: string): boolean => {
     if (!baseRef) return false;
     const heads: string[] = [];
@@ -1099,7 +1312,7 @@ export function discoverOpenPrHistory(
     bodies.push(bodyText);
   }
   const combinedBody = combineHostedPrBodies(bodies);
-  const runs = receiptRuns(combinedBody);
+  const runs = receiptRuns(combinedBody).filter(r => isAuthoritativeForChannel(r, env));
   const hasStopLock = runs.some(r => isReceiptStopPermanentWithLedger(r, opts.localStops, opts.localRecords));
   const hasHardStopLock = runs.some(r => r.mark === 'stop' && isHardPermanentStopLock({ source: 'stop', mark: r.mark, reason: r.reason, explicit_human_stop: r.explicit_human_stop, review_loop: r.review_loop }));
   const isAnc = (a: string, d: string): boolean => {
@@ -1108,8 +1321,9 @@ export function discoverOpenPrHistory(
     if (!/^[0-9a-f]{40,64}$/.test(al) || !/^[0-9a-f]{40,64}$/.test(dl)) return false;
     return spawnSync('git', ['merge-base', '--is-ancestor', al, dl], { cwd, encoding: 'utf8', timeout: 10_000, env: gitEnv }).status === 0;
   };
-  const ext = combinedBody ? prExternalPriorRounds(combinedBody, { ...opts, isAncestor: isAnc }) : { rounds: 0, full: 0, unmatchedRounds: 0, unmatchedFull: 0, selfStubDeducted: false };
-  const hasPrHistory = runs.length > 0 || Boolean(combinedBody && extractReceipt(combinedBody).receipt);
+  const ext = combinedBody ? prExternalPriorRounds(combinedBody, { ...opts, isAncestor: isAnc, env }) : { rounds: 0, full: 0, unmatchedRounds: 0, unmatchedFull: 0, selfStubDeducted: false };
+  const rawCombinedReceipt = combinedBody ? extractReceipt(combinedBody).receipt : undefined;
+  const hasPrHistory = runs.length > 0 || Boolean(rawCombinedReceipt && isAuthoritativeForChannel(rawCombinedReceipt, env));
   return {
     priorRounds: ext.rounds,
     priorFull: ext.full,
