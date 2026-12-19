@@ -18,7 +18,7 @@ import { isOpenFinding } from './headless-artifacts';
 import { guardBranchLedgerWrite, isAuthoritativeForChannel, isLabOriginatedRecord } from './lab-provenance';
 import { resolveAuthoritativeRowFindings } from './review-convergence-approvals';
 import { isVerifiedOutsideDeferred, prOutsideDiffChecker } from './review-outside-defer';
-import { isAttemptScopedStopReason, isHardPermanentStopLock, isPermanentConvergenceStop, isTransientOrReversibleStop } from './review-convergence-types';
+import { isAttemptScopedStopReason, isHardPermanentStopLock, isMachineLocalRefusalReason, isPermanentConvergenceStop, isPreservedMachineLocalStopReason, isTransientOrReversibleStop } from './review-convergence-types';
 import { isReceiptStopPermanentWithLedger, type LocalStopMatchLike } from './review-convergence-voices';
 import { splitAgentNotes, withAgentNotes } from './agent-notes';
 import { prExternalPriorRounds, type PrPriorTotals } from './pr-review-history';
@@ -476,10 +476,16 @@ function reviewCoversVoice(cov: CoveringReviewEntry, v: ParsedVoiceRow): boolean
   return false;
 }
 
+const rowBranchIdOf = (r: Record<string, any>): string => (
+  typeof r?.review_binding?.branch_id === 'string' ? r.review_binding.branch_id.trim().toLowerCase()
+    : (typeof r?.logged_branch_id === 'string' ? r.logged_branch_id.trim().toLowerCase() : '')
+);
+
 export function readShipReviewRows(
   reviewLogPath: string,
-  opts: { dispatchedCommits?: ReadonlySet<string>; dispatchedTrees?: ReadonlySet<string>; stateRoot?: string; cwd?: string; base?: string; env?: Env } = {},
+  opts: { dispatchedCommits?: ReadonlySet<string>; dispatchedTrees?: ReadonlySet<string>; stateRoot?: string; cwd?: string; base?: string; env?: Env; branchId?: string } = {},
 ): Record<string, any>[] {
+  const expectedBranchId = opts.branchId?.trim().toLowerCase();
   const findingsCtx = opts.stateRoot && opts.cwd ? { stateRoot: opts.stateRoot, cwd: opts.cwd } : undefined;
   const outsideDiff = makeLazyOutsideDiff(opts.cwd, opts.base, opts.env);
   if (!fs.existsSync(reviewLogPath)) return [];
@@ -518,6 +524,8 @@ export function readShipReviewRows(
     let r: Record<string, any>;
     try { r = JSON.parse(line); } catch { continue; }
     if (!r || typeof r !== 'object' || Array.isArray(r) || r.event === 'start') continue;
+    const rowBranchIdKey = rowBranchIdOf(r);
+    if (expectedBranchId && rowBranchIdKey && rowBranchIdKey !== expectedBranchId) continue;
     const isShipVia = r.via === 'ship';
     const rawStatus0 = typeof r.status === 'string' ? r.status.trim().toLowerCase() : '';
     const hasBindingObj = Boolean(r.review_binding && typeof r.review_binding === 'object' && !Array.isArray(r.review_binding));
@@ -538,7 +546,7 @@ export function readShipReviewRows(
       const bindingState = typeof r.review_binding?.state === 'string' ? r.review_binding.state.trim().toLowerCase() : '';
       const movedCommit = bindingState === 'changed' && !!startWtree && !!commitTree && startWtree !== commitTree;
       const incompleteOrStopped = rawStatus0 === 'stopped' || r.completed === false;
-      const key = JSON.stringify([r.pass ?? null, commit, startWtree, r.status_source ?? null, r.findings_file ?? null, r.findings_sha256 ?? null, rawStatus0, isLabOriginatedRecord(r), typeof r.findings === 'number' ? r.findings : (Array.isArray(r.findings) ? r.findings : []).map((f: any) => (f && typeof f === 'object' ? (findingId(f) || JSON.stringify(f)) : '')).sort()]);
+      const key = JSON.stringify([rowBranchIdKey, r.pass ?? null, commit, startWtree, r.status_source ?? null, r.findings_file ?? null, r.findings_sha256 ?? null, rawStatus0, isLabOriginatedRecord(r), typeof r.findings === 'number' ? r.findings : (Array.isArray(r.findings) ? r.findings : []).map((f: any) => (f && typeof f === 'object' ? (findingId(f) || JSON.stringify(f)) : '')).sort()]);
       const rowChanPrefix = isLabOriginatedRecord(r) ? 'lab:' : 'stable:';
       if (!isShipVia) {
         const matchesDispatched = matchesDispatchedSet(rowChanPrefix, commit, tree, startWtree);
@@ -587,7 +595,13 @@ export function readShipReviewRows(
   const mergedVoiceAnonBlocking = new Set<string>();
   const voiceGroups = new Map<string, Record<string, any>[]>();
   for (const v of voiceRows) {
-    const sameChan = (c: CoveringReviewEntry) => isLabOriginatedRecord(deduped.get(c.key)?.row) === isLabOriginatedRecord(v.row);
+    const vBid = rowBranchIdOf(v.row);
+    const sameChan = (c: CoveringReviewEntry) => {
+      const cRow = deduped.get(c.key)?.row;
+      if (isLabOriginatedRecord(cRow) !== isLabOriginatedRecord(v.row)) return false;
+      const cBid = cRow ? rowBranchIdOf(cRow) : '';
+      return !vBid || !cBid || vBid === cBid;
+    };
     const cov = (v.pass !== undefined
       ? coveringList.findLast(c => c.pass === v.pass && sameChan(c) && reviewCoversVoice(c, v))
       : undefined)
@@ -614,7 +628,7 @@ export function readShipReviewRows(
       continue;
     }
     if (!v.standaloneEligible) continue;
-    const baseKey = `${isLabOriginatedRecord(v.row) ? 'lab' : 'stable'}:${v.tree || v.commit.slice(0, 12)}`;
+    const baseKey = `${isLabOriginatedRecord(v.row) ? 'lab' : 'stable'}:${vBid}:${v.tree || v.commit.slice(0, 12)}`;
     let gKey = baseKey;
     const existingGroup = voiceGroups.get(baseKey);
     if (existingGroup && v.pass !== undefined) {
@@ -674,15 +688,19 @@ export function hasVoiceRowAt(
   resolveCommitFn: (commit: string) => { head: string; tree: string },
   afterMs?: number,
   env: Env = process.env,
+  branchId?: string,
 ): boolean {
   if (!fs.existsSync(reviewLogPath)) return false;
   let text = '';
   try { text = fs.readFileSync(reviewLogPath, 'utf8'); } catch { return false; }
+  const expBid = branchId?.toLowerCase();
   for (const line of text.split('\n')) {
     if (!line.trim()) continue;
     let r: Record<string, any>;
     try { r = JSON.parse(line); } catch { continue; }
     if (!r || typeof r !== 'object' || Array.isArray(r) || r.via !== 'ship' || !VOICE_START_SKILLS.has(String(r.skill ?? '')) || !isAuthoritativeForChannel(r, env)) continue;
+    const rowBid = typeof r.review_binding?.branch_id === 'string' ? r.review_binding.branch_id.toLowerCase() : (typeof r.logged_branch_id === 'string' ? r.logged_branch_id.toLowerCase() : '');
+    if (expBid && rowBid && rowBid !== expBid) continue;
     if (afterMs !== undefined && Number.isFinite(afterMs)) {
       const rowMs = Date.parse(String(r.timestamp ?? r.review_binding?.started_at ?? ''));
       if (Number.isFinite(rowMs) && rowMs < afterMs) continue;
@@ -701,10 +719,13 @@ export function readVoiceOpenBlockersAt(
   resolveCommitFn: (commit: string) => { head: string; tree: string },
   findingsCtx?: { stateRoot: string; cwd: string; base?: string },
   env: Env = process.env,
+  branchId?: string,
+  matchMode: 'exact' | 'tree' | 'amended-tree' = 'exact',
 ): string[] {
   if (!fs.existsSync(reviewLogPath)) return [];
   let text = '';
   try { text = fs.readFileSync(reviewLogPath, 'utf8'); } catch { return []; }
+  const expBid = branchId?.toLowerCase();
   const outsideDiff = makeLazyOutsideDiff(findingsCtx?.cwd, findingsCtx?.base, env);
   const out = new Set<string>();
   for (const line of text.split('\n')) {
@@ -712,11 +733,13 @@ export function readVoiceOpenBlockersAt(
     let r: Record<string, any>;
     try { r = JSON.parse(line); } catch { continue; }
     if (!r || typeof r !== 'object' || Array.isArray(r) || r.via !== 'ship' || !VOICE_START_SKILLS.has(String(r.skill ?? '')) || !isAuthoritativeForChannel(r, env)) continue;
+    const rowBid = rowBranchIdOf(r);
+    if (expBid && rowBid && rowBid !== expBid) continue;
     const rawCommit = typeof r.commit_full === 'string' && SHA40_RE.test(r.commit_full) ? r.commit_full : String(r.commit ?? '');
     if (!rawCommit) continue;
     const { head, tree } = resolveCommitFn(rawCommit);
     const rowTree = typeof r.tree === 'string' && SHA40_RE.test(r.tree) ? r.tree.toLowerCase() : tree;
-    if (head !== rev.head || rowTree !== rev.tree) continue;
+    if (rowTree !== rev.tree || (matchMode === 'exact' && head !== rev.head) || (matchMode === 'amended-tree' && head === rev.head)) continue;
     const eff = resolveRowFindingsIfDerived(r, findingsCtx);
     for (const b of rowOpenBlockers(eff.row, outsideDiff)) out.add(b);
   }
@@ -729,21 +752,26 @@ export function hasUnlocatedVoiceBlockerAt(
   resolveCommitFn: (commit: string) => { head: string; tree: string },
   findingsCtx?: { stateRoot: string; cwd: string; base?: string },
   env: Env = process.env,
+  branchId?: string,
+  matchMode: 'exact' | 'tree' | 'amended-tree' = 'exact',
 ): boolean {
   if (!fs.existsSync(reviewLogPath)) return false;
   let text = '';
   try { text = fs.readFileSync(reviewLogPath, 'utf8'); } catch { return false; }
+  const expBid = branchId?.toLowerCase();
   const outsideDiff = makeLazyOutsideDiff(findingsCtx?.cwd, findingsCtx?.base, env);
   for (const line of text.split('\n')) {
     if (!line.trim()) continue;
     let r: Record<string, any>;
     try { r = JSON.parse(line); } catch { continue; }
     if (!r || typeof r !== 'object' || Array.isArray(r) || r.via !== 'ship' || !VOICE_START_SKILLS.has(String(r.skill ?? '')) || !isAuthoritativeForChannel(r, env)) continue;
+    const rowBid = rowBranchIdOf(r);
+    if (expBid && rowBid && rowBid !== expBid) continue;
     const rawCommit = typeof r.commit_full === 'string' && SHA40_RE.test(r.commit_full) ? r.commit_full : String(r.commit ?? '');
     if (!rawCommit) continue;
     const { head, tree } = resolveCommitFn(rawCommit);
     const rowTree = typeof r.tree === 'string' && SHA40_RE.test(r.tree) ? r.tree.toLowerCase() : tree;
-    if (head !== rev.head || rowTree !== rev.tree) continue;
+    if (rowTree !== rev.tree || (matchMode === 'exact' && head !== rev.head) || (matchMode === 'amended-tree' && head === rev.head)) continue;
     const eff = resolveRowFindingsIfDerived(r, findingsCtx);
     if (eff.failed || rowHasAnonymousOpenBlocker(eff.row, outsideDiff)) return true;
   }
@@ -762,6 +790,7 @@ export function matchesAdmittedOut(targetOut: string | undefined, roundOut: stri
 
 export interface UnconsumedReviewStart {
   token: string; file: string; skill: string; wtree: string; started_at: string;
+  head?: string; tree?: string;
   repo?: string; branch: string;
 }
 
@@ -848,6 +877,7 @@ export function isSelfDeadlockCapRefusal(
   stop: { source: string; head: string; tree: string; reason: string; unresolved_blockers: readonly string[] },
   rev: { head: string; tree: string },
 ): boolean {
+  if (isPermanentConvergenceStop(stop) || isPreservedMachineLocalStopReason(stop.reason)) return false;
   return stop.source === 'cap-refusal'
     && stop.head === rev.head
     && stop.tree === rev.tree
@@ -875,11 +905,11 @@ export function isSupersededCapRefusal(
   env: Env = process.env,
 ): boolean {
   if (stop.source !== 'cap-refusal') return false;
-  if (isPermanentConvergenceStop(stop)) return false;
+  if (isPermanentConvergenceStop(stop) || isPreservedMachineLocalStopReason(stop.reason)) return false;
   const isReversibleOrAttempt = isTransientOrReversibleStop(stop) || isAttemptScopedStopReason(stop.reason);
   if (!isReversibleOrAttempt && stop.unresolved_blockers.some(b => b && b !== '?::')) return false;
   if (stop.head !== rev.head || stop.tree !== rev.tree) return false;
-  if (state.rounds < state.cap) return true;
+  if (state.rounds < state.cap && !isMachineLocalRefusalReason(stop.reason)) return true;
   const stopMs = Date.parse(stop.at);
   if (!Number.isFinite(stopMs)) return false;
   return state.records.some(r => {
@@ -941,8 +971,11 @@ function manifestLogStartTokens(manifestFile?: string): string[] {
 export function readUnconsumedStarts(
   cwd: string,
   env: Env,
-  rev: { branch: string; slug: string },
+  rev: { branch: string; slug: string; head?: string; tree?: string; wtree?: string; dirty?: boolean },
   recordedOuts: readonly (string | undefined)[],
+  opts?: {
+    isStaleZeroReaderStart?: (start: { token: string; skill: string; head: string; tree: string; wtree: string }) => boolean;
+  },
 ): UnconsumedReviewStart[] {
   const startsDir = path.join(resolveStateRoot(env), 'projects', rev.slug, '.review-starts');
   if (!fs.existsSync(startsDir)) return [];
@@ -970,10 +1003,29 @@ export function readUnconsumedStarts(
       if (branch && branch !== rev.branch) continue;
       if (repo && canonicalPath(repo) !== cwdCanon) continue;
       if (skill && !START_SKILLS.has(skill)) continue;
+      const parsedHead = typeof parsed.head === 'string' && SHA40_RE.test(parsed.head.trim()) ? parsed.head.trim().toLowerCase() : undefined;
+      const parsedTree = typeof parsed.tree === 'string' && SHA40_RE.test(parsed.tree.trim()) ? parsed.tree.trim().toLowerCase() : undefined;
+      const parsedWtree = typeof parsed.wtree === 'string' && SHA40_RE.test(parsed.wtree.trim()) ? parsed.wtree.trim().toLowerCase() : undefined;
+      const startedAt = typeof parsed.started_at === 'string' && parsed.started_at.trim() ? parsed.started_at.trim() : undefined;
+      const isSymlink = (() => { try { return fs.lstatSync(full).isSymbolicLink(); } catch { return true; } })();
+      if (
+        suffix === '.json'
+        && !isSymlink
+        && skill === 'review'
+        && Boolean(repo) && Boolean(branch) && Boolean(startedAt)
+        && parsedHead && parsedTree && parsedWtree
+        && rev.head && rev.tree && rev.wtree && !rev.dirty && rev.wtree === rev.tree
+        && parsedHead !== rev.head
+        && opts?.isStaleZeroReaderStart?.({ token, skill, head: parsedHead, tree: parsedTree, wtree: parsedWtree })
+      ) {
+        continue;
+      }
       out.push({
         token, file: full, skill: skill || 'unknown',
         wtree: typeof parsed.wtree === 'string' ? parsed.wtree.toLowerCase() : 'unknown',
         started_at: typeof parsed.started_at === 'string' ? parsed.started_at : 'unknown',
+        ...(parsedHead ? { head: parsedHead } : {}),
+        ...(parsedTree ? { tree: parsedTree } : {}),
         ...(repo ? { repo } : {}), branch: branch || rev.branch,
       });
     } catch {
@@ -1002,12 +1054,13 @@ export function isInFlightPass1Start(
   stopsCount: number,
   unconsumedStarts: readonly UnconsumedReviewStart[],
   currentWtree: string,
-  opts: { kind: string; pass?: number; last?: string },
+  opts: { kind: string; pass?: number; last?: string; currentHead?: string },
 ): boolean {
   if (opts.kind !== 'plan' || rounds !== 0 || stopsCount !== 0) return false;
   if ((opts.pass ?? 0) !== 0 || (opts.last && opts.last !== 'none')) return false;
   if (unconsumedStarts.length !== 1) return false;
   const s = unconsumedStarts[0]!;
+  if (opts.currentHead && s.head && s.head !== opts.currentHead) return false;
   return s.skill === 'review' && s.wtree === currentWtree && !s.file.endsWith('.aborting.json');
 }
 
@@ -1487,4 +1540,41 @@ export function resolvePriorMarkNeeds(opts: {
     }
   }
   return { neededRounds, neededFull, shouldWrite, coveredRuns };
+}
+
+export function isZeroReaderCancelledLedger(
+  ledgerPath: string | undefined,
+  manifest: ManifestStartMeta | null | undefined,
+  preloadedEvents?: readonly Record<string, any>[],
+): boolean {
+  if (!ledgerPath || !fs.existsSync(ledgerPath) || !manifest || !Array.isArray(manifest.readers)) return false;
+  const events = preloadedEvents ?? readLedgerEvents(ledgerPath);
+  if (events.some(e => e.event === 'judge' && e.ok === true)) return false;
+  const renderedReaders = new Set<string>();
+  const latestByReader = new Map<string, string>();
+  let anyDispatchedInLedger = false;
+  for (const e of events) {
+    const ev = String(e.event ?? '');
+    if (ev === 'sent' || ev === 'output' || ev === 'judge' || ev === 'stage-resumed' || ev === 'quarantined') anyDispatchedInLedger = true;
+    if (typeof e.reader === 'string') {
+      if (ev === 'rendered') renderedReaders.add(e.reader);
+      latestByReader.set(e.reader, ev);
+    }
+  }
+  const anyDispatchedInManifest = manifest.readers.some(
+    x => Boolean(x.quarantined)
+      || Boolean((x as { path?: unknown }).path)
+      || Boolean((x as { output?: unknown }).output)
+      || (!!x.state && x.state !== 'planned' && x.state !== 'rendered'),
+  );
+  const hasLogStarts = Boolean(manifest.log_starts && Object.keys(manifest.log_starts).length > 0);
+  const hasSweeps = Boolean(
+    manifest.sweeps && Object.values(manifest.sweeps).some(s => Boolean(s && (s.start || s.end || (Array.isArray(s.history) && s.history.length > 0)))),
+  );
+  return !anyDispatchedInLedger
+    && !anyDispatchedInManifest
+    && !hasLogStarts
+    && !hasSweeps
+    && renderedReaders.size > 0
+    && [...renderedReaders].every(reader => latestByReader.get(reader) === 'cancelled');
 }
