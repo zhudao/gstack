@@ -334,8 +334,7 @@ overshoot is bounded by the misprojection of work admitted before the stop.
 **Fix.** The run ended status=incomplete with a resumable record. Before resuming or asking
 for a raise, audit what spend bought against existing receipts, prior findings (including
 triaged notes), CI status, and remaining commitments, and diagnose any underlying defect
-or waste first (deferring any fix that needs additional budget until authorized resume). Under a crew, routine in-scope engineering cap adjustments within crew share
-belong to the Captain (and crew share gaps go to the workflow/org orchestrator), never an
+or waste first (deferring any fix that needs additional budget until authorized resume). Under a crew, explicit non-owner cap adjustments belong to the Captain, never an
 owner picker; escalate to the owner only for an explicit owner-set cap or restriction,
 external spend, or another owner-only hold (or when running without a Captain). Run the
 printed `RECOVER:` line through the supported resume command with
@@ -639,6 +638,11 @@ not written.
 
 **Fix.** Fix the findings file, not the claim, and log again. Omit the claimed
 fields and let the row be derived from the file.
+
+<a id="review-hybrid-findings-refused"></a>
+### `REVIEW_HYBRID_FINDINGS_REFUSED`
+
+**Meaning.** `gstack-review-log` was invoked with `--findings <file>` while the JSON payload also carried non-empty inline `findings`. Combining both creates a hybrid derived row that downstream convergence and receipt verification reject, so the write is refused immediately without consuming the start token. **Fix.** Omit inline `findings` when passing `--findings <file>` (or remove `--findings` to log inline findings) and retry with the same `--finish <token>`.
 
 <a id="review-finish-token-missing"></a>
 ### `REVIEW_FINISH_TOKEN_MISSING`

@@ -2055,8 +2055,10 @@ construction:
    context; `outside`: anything else), a `kind`, `blocking` and a `scope`.
    `blocking` is a CRITICAL defect: a test that would fail, a production break, a
    security or data-loss defect. Everything else (an advisory, an informational
-   item, a test gap, a wording note) is below the floor. Pass 1 fixes findings in
-   the diff (`scope: fix`). A CRITICAL `testing` finding on a test file the diff does
+   item, a test gap, a wording note) is below the floor. Pass 1 fixes actionable
+   defects in the diff (`scope: fix`), while advisories and optional nits stay
+   `scope: note` from pass 1 on (never auto-edited, never an interactive ASK,
+   never a Pass-2 trigger). A CRITICAL `testing` finding on a test file the diff does
    not touch (an unchanged test the diff breaks) is a blocking defect and `scope: fix`,
    since the test passed on the base (HARN-92). Any other blocking finding in code the PR did not change is
    `scope: defer`: `gstack-review-scope defer` records it for the PR, files no
@@ -2365,8 +2367,12 @@ That ruling's lines show its reason and its location as `<path>:<line> (red-team
 <a id="gate-dispositions"></a>
 **Gate dispositions (GST-2491).** A ruling never closes a gate finding (a loosened
 gate the review logged with a `gate` tag and the hunk identity `gate_id`). In an
-interactive session the human answers `review-gate-disposition`; in an unattended
-one `gstack-review-log` logs every gate finding `open`, and the log stays so. When
+interactive session the human answers `review-gate-disposition`, and
+`gstack-review-log` honors `restored` or `kept` with a non-empty `reason` on a
+string-tagged gate when it stamps `actor: "interactive"` at write time (bare
+`kept` without a reason and boolean `gate: true` always stay `open`); in an
+unattended, spawned, headless, or derived (`--findings`) session
+`gstack-review-log` logs every gate finding `open`, and the log stays so. When
 the owner approved the gate change, the owner's answer goes through the approval
 record instead, recorded outside the lane's /gstack-ship run at the stop head, one finding
 per row:
@@ -2418,6 +2424,11 @@ line each for the PR body; `gstack-ship-receipt write` records them as
 `gate_dispositions` and refuses a `--body` that does not carry each line word for
 word; and the READY block prints each as `GATE_DISPOSITION:`
 ([troubleshooting](../crew/docs/troubleshooting.md#gate-finding-open-unattended)).
+Authorized nonblocking notes (`blocking: false`, `action: "noted"` for ordinary
+reversible risk) stay visible in `findings` and `nonblocking_notes` without
+blocking release; catastrophic/one-way, reopened, unclassified, in-diff deferred
+`CRITICAL`, and protected-gate findings remain hard blockers across all
+consumers (`lib/review-finding-state.ts`).
 
 <a id="gate-disposition-acceptance"></a>
 **Who authorizes a disposition.** A lane is a same-user agent, so it can still forge

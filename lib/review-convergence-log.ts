@@ -5,7 +5,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { makeLazyOutsideDiff } from "./branch-review-starts";
 import { isAuthoritativeForChannel } from "./lab-provenance";
-import { isOpenFinding } from "./headless-artifacts";
+import { isOpenFinding, isVerifiedInteractiveGateAcceptance } from "./review-finding-state";
 import { fingerprintPath } from "./review-hunks";
 import { FUTURE_CLOCK_SKEW_MS, canonicalRootCauseKey, classifyFindingOpenState, convergenceStatePath, isSafePathUnderProjects, isValidSkippedVoiceRow, mapFindingEvidence, normText, parseIsoUtcMsStrict, reconcileScannedVoiceRows, resolveAuthoritativeRowFindings, resolveFindingBlockingAndSeverity, type ReconcileVoiceLike } from "./review-convergence-approvals";
 export { resolveAuthoritativeRowFindings };
@@ -405,13 +405,14 @@ function mapLogFindingsForRound(
     const effectiveRenamedFrom = rn ?? prevRcField;
     const allAliases = [...new Set([rawRcId, rootCauseId, fp ? `fp:${fp.toLowerCase()}` : null, rep, par, sp, rn, prevRcField].filter((v): v is string => Boolean(v)))];
     const matchesPriorOpen = allAliases.some((a) => prevOpenIds.has(a) || [...prevOpenIds.values()].some((m) => m.aliases.includes(a)));
-    if (rawIsClosed && roundNumber > 1 && !treeChangedFromPrev && matchesPriorOpen) {
+    const verifiedInteractiveGate = isVerifiedInteractiveGateAcceptance(raw);
+    if (rawIsClosed && roundNumber > 1 && !treeChangedFromPrev && matchesPriorOpen && !verifiedInteractiveGate) {
       return { ok: false, reason: "same_tree_closure_unverified" };
     }
     const rawSt = typeof raw.status === "string" ? raw.status.trim().toLowerCase() : "";
     const rawAct = typeof raw.action === "string" ? raw.action.trim().toLowerCase() : "";
     const explicitVerifiedClose = rawSt === "verified_closed" || rawAct === "closed";
-    const canVerifyClose = (rawIsClosed && (rawAct === "restored" || rawAct === "deferred"))
+    const canVerifyClose = (rawIsClosed && (rawAct === "restored" || rawAct === "deferred" || verifiedInteractiveGate))
       || (explicitVerifiedClose
         ? (roundNumber === 1 || (treeChangedFromPrev && matchesPriorOpen))
         : (roundNumber > 1 && treeChangedFromPrev && matchesPriorOpen && scanned.bindingState !== "changed"));
@@ -675,14 +676,15 @@ function buildAuthoritativeSnapshots(
     if (i > 0 && !gitIsAncestor(cwd, prevHead, evalHead, env)) return { ok: false, reason: "non_monotonic_git_ancestry" };
     const roundNumber = i + 1;
     const treeChanged = i > 0 && evalTree !== prevTree && evalHead !== prevHead;
-    const needsRangeFiles = roundNumber > 1 && treeChanged && !row.isScoped && (Boolean(row.rangeBase) || row.reviewScope === "frozen" || row.reviewScope === "diff-plus-blocking");
+    const effectiveRow = rec.round_kind === "scoped" && !row.isScoped ? { ...row, isScoped: true } : row;
+    const needsRangeFiles = roundNumber > 1 && treeChanged && !effectiveRow.isScoped && (Boolean(effectiveRow.rangeBase) || effectiveRow.reviewScope === "frozen" || effectiveRow.reviewScope === "diff-plus-blocking");
     let allowedImplicitFiles: Set<string> | null = null;
     if (needsRangeFiles) {
-      const diffFiles = gitChangedFiles(cwd, row.rangeBase ?? prevHead, evalHead, prevHead, env);
-      if (diffFiles === null && row.rangeBase) return { ok: false, reason: "invalid_range_base" };
+      const diffFiles = gitChangedFiles(cwd, effectiveRow.rangeBase ?? prevHead, evalHead, prevHead, env);
+      if (diffFiles === null && effectiveRow.rangeBase) return { ok: false, reason: "invalid_range_base" };
       allowedImplicitFiles = diffFiles ?? new Set<string>();
     }
-    const mapped = mapLogFindingsForRound(row, roundNumber, prevOpen, treeChanged, evalHead, allowedImplicitFiles, makeLazyOutsideDiff(cwd, base, env));
+    const mapped = mapLogFindingsForRound(effectiveRow, roundNumber, prevOpen, treeChanged, evalHead, allowedImplicitFiles, makeLazyOutsideDiff(cwd, base, env));
     if (!mapped.ok) return { ok: false, reason: mapped.reason };
     const recStartMs = earliestRecordStartMs([rec], earliestMs);
     if (recStartMs < earliestMs) earliestMs = recStartMs;
