@@ -41,6 +41,7 @@ import { withFileLock } from './spend-ledger';
 import { resolveStateRoot } from './state-root';
 
 export const START_UUID = /^[0-9a-f-]{36}$/i;
+export const ABORTABLE_START_SKILLS = new Set(['review', 'adversarial-review']);
 const START_SKILLS = new Set(['review', 'review-fix-check', 'adversarial-review', 'edge-case-audit', 'codex-review', 'ship']);
 const VOICE_START_SKILLS = new Set(['adversarial-review', 'edge-case-audit', 'codex-review']);
 const SHA40_RE = /^[0-9a-f]{40,64}$/i;
@@ -1074,7 +1075,7 @@ export function readUnconsumedStarts(
   rev: { branch: string; slug: string; head?: string; tree?: string; wtree?: string; dirty?: boolean },
   recordedOuts: readonly (string | undefined)[],
   opts?: {
-    isStaleZeroReaderStart?: (start: { token: string; skill: string; head: string; tree: string; wtree: string }) => boolean;
+    isStaleZeroReaderStart?: (start: { token: string; skill: string; head: string; tree: string; wtree: string; started_at: string }) => boolean;
   },
 ): UnconsumedReviewStart[] {
   const startsDir = path.join(resolveStateRoot(env), 'projects', rev.slug, '.review-starts');
@@ -1111,12 +1112,12 @@ export function readUnconsumedStarts(
       if (
         suffix === '.json'
         && !isSymlink
-        && skill === 'review'
+        && ABORTABLE_START_SKILLS.has(skill)
         && Boolean(repo) && Boolean(branch) && Boolean(startedAt)
         && parsedHead && parsedTree && parsedWtree
         && rev.head && rev.tree && rev.wtree && !rev.dirty && rev.wtree === rev.tree
         && parsedHead !== rev.head
-        && opts?.isStaleZeroReaderStart?.({ token, skill, head: parsedHead, tree: parsedTree, wtree: parsedWtree })
+        && opts?.isStaleZeroReaderStart?.({ token, skill, head: parsedHead, tree: parsedTree, wtree: parsedWtree, started_at: startedAt! })
       ) {
         continue;
       }
@@ -1355,7 +1356,7 @@ export function discoverOpenPrHistory(
   opts: {
     activeRun?: string;
     passedInRun?: number;
-    localRecords?: readonly { run?: string; head: string; tree?: string; round_kind?: 'full' | 'scoped' }[];
+    localRecords?: readonly { run?: string; head: string; tree?: string; round_kind?: 'full' | 'scoped'; read_only?: boolean }[];
     localStops?: readonly LocalStopMatchLike[];
   } = {},
 ): DiscoveredHostedPrHistory | null {
