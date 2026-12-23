@@ -99,13 +99,11 @@ describe('task-class model routing defaults — 5 control cases', () => {
       const text = readDoc(rel);
       expect(text, rel).toContain('google/gemini-4-neon');
       expect(text, rel).toContain('xhigh');
-      expect(text, rel).toContain('anthropic/claude-opus-5-5');
+      expect(text, rel).toContain('anthropic/claude-opus-5-6');
       expect(text, rel).toContain('COLLECT_SAME_FAMILY');
       expect(text, rel).toContain('cyber_policy');
-      expect(text, rel).toContain('specialist');
       expect(text, rel).toContain('red-team');
-      expect(text, rel).toContain('adversarial-native');
-      expect(text, rel).toContain('targeted');
+      expect(text, rel).toContain('outside-voice');
       expect(text, rel).toContain('Step 14.5');
       const flat = readFlat(rel);
       expect(flat, rel).not.toMatch(/bounded bugs? with a clear(?: reproducing)? test (?:use|route to) `?openai\/gpt-6\.3-astra/i);
@@ -125,7 +123,7 @@ describe('task-class model routing defaults — 5 control cases', () => {
       const delegated = readDoc(rel);
       expect(delegated, rel).toContain('gstack-models resolve --role agent');
       expect(delegated, rel).toContain('docs/model-policy.md');
-      expect(delegated, rel).not.toMatch(/google\/gemini-4-neon|anthropic\/claude-opus-5-5|anthropic\/claude-fable-5-2|gemini-4-carbon|GPT-6\.3 Astra/);
+      expect(delegated, rel).not.toMatch(/google\/gemini-4-neon|anthropic\/claude-opus-5-6|anthropic\/claude-fable-5-2|gemini-4-carbon|GPT-6\.3 Astra/);
     }
   });
 
@@ -315,7 +313,7 @@ describe('task-class model routing defaults — 5 control cases', () => {
     expect(policyDoc).toContain('## Cross-modal evaluation judges');
     expect(policyDoc).toContain('google/gemini-4-carbon');
     expect(policyDoc).toContain('openai/gpt-6.3-astra');
-    expect(policyDoc).toContain('anthropic/claude-opus-5-5');
+    expect(policyDoc).toContain('anthropic/claude-opus-5-6');
   });
 
   test('updated public routing docs stay 100% generic (no internal rule numbers or ticket/crew codes)', () => {
