@@ -13,7 +13,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { classifyDiff, planReview, scanNumbers, type PlanInput } from '../lib/review-depth';
 import { raisedBy, summarizeReviewLoop } from '../lib/review-scope';
-import { TARGETED_RULES, targetedBrief, targetedBriefSha, targetedClasses, type TargetedClass, type TargetedInput } from '../lib/review-targeted';
+import { TARGETED_RULES, targetedBriefSha, targetedClasses, type TargetedClass, type TargetedInput } from '../lib/review-targeted';
 import { carryReceipt, extractReceipt, renderReceiptBlock } from '../lib/ship-receipt';
 import { bindShippedReceipt, parseReviewTargeted, receiptTargetedVerdict } from '../lib/ship-receipt-depth';
 import type { ShipReceipt } from '../lib/headless-artifacts';
@@ -79,42 +79,18 @@ describe('targetedClasses: the four classes from added and deleted lines', () =>
   });
 });
 
-describe('the targeted brief', () => {
-  const text = fs.readFileSync(path.join(ROOT, 'review/specialists/targeted.md'), 'utf8');
-  // Value: protects=the brief carries Garry's floor and the checklist's uncapped-spend rule word for word; fails_when=the floor is
-  //   paraphrased or the money block cites a line the checklist no longer has; seam=review/specialists/targeted.md
-  test('states the floor verbatim, cites the Forced-CRITICAL spend line the checklist still has, and keeps the specialist schema', () => {
-    expect(text).toContain('CRITICAL is the blocking floor: a finding that would fail a test, break production, lose data or secrets, or open a security hole (injection, authorization gap, secret exposure). Everything else is INFORMATIONAL.');
-    const checklist = fs.readFileSync(path.join(ROOT, 'review/checklist.md'), 'utf8');
-    for (const quote of ['a paid call, retry or loop with no cap', 'CRITICAL on sight']) { expect(text).toContain(quote); expect(checklist).toContain(quote); }
-    expect(text).toContain('Read-only');
-    expect(text).toContain('If no findings: output `NO FINDINGS` and nothing else.');
-    expect(text).toContain('"specialist":"targeted"');
-  });
-  test('targetedBrief keeps the preamble and only the blocks of the classes that hit', () => {
-    const brief = targetedBrief(text, ['money', 'secret']);
-    expect(brief).toContain('CRITICAL is the blocking floor');
-    expect(brief).toContain('## money');
-    expect(brief).toContain('## secret');
-    expect(brief).not.toContain('## gate');
-    expect(brief).not.toContain('## auth');
-    expect(() => targetedBrief(text, [])).toThrow(/no class/);
-    expect(targetedBriefSha()).toBe(createHash('sha256').update(fs.readFileSync(path.join(ROOT, 'review/specialists/targeted.md'))).digest('hex'));
-  });
-});
-
 describe('planReview asks for no targeted reader', () => {
   const plan = (o: Partial<PlanInput>) => planReview({ paths: ['src/a.ts'], scope: {}, gateTagged: 0, diffLines: 5, numbers: scanNumbers({}), history: { fullPasses: 0, last: 'none' }, ...o } as PlanInput);
   const roles = (p: ReturnType<typeof plan>) => p.dispatches.map(d => `${d.role} ${d.effort}`);
   const both = ['red-team full', 'outside-voice host'];
-  test('a class hit keeps both readers at light, standard and full depth, and the red team on the full pass a below-floor fix earns (GST-3562 A)', () => {
+  test('a class hit keeps both readers at light, standard and full depth, and on the full pass a below-floor fix earns (GST-3562 A)', () => {
     const standard = { diffLines: 80, perPath: [{ path: 'src/a.ts', lines: 80, binary: false }], targeted: { classes: ['secret'] }, floor: 'standard' } as Partial<PlanInput>;
     for (const [depth, o] of [['light', { targeted: { classes: ['money'] } }], ['standard', standard], ['full', { gateTagged: 1, targeted: { classes: ['gate'] } }]] as [string, Partial<PlanInput>][]) {
       const p = plan(o);
       expect<unknown>([p.depth, roles(p)]).toEqual([depth, both]);
     }
     const below = plan({ targeted: { classes: ['money'] }, adversarialRan: true, history: { fullPasses: 1, last: 'full', fixedBelow: true } });
-    expect([below.next.step, roles(below)]).toEqual(['full', ['red-team full']]);
+    expect([below.next.step, roles(below)]).toEqual(['full', ['red-team full', 'outside-voice host']]);
     expect(below.next.reason).toContain('GST-3562 A');
     expect(plan({ targeted: { classes: ['money'] }, history: { fullPasses: 1, last: 'full' } }).dispatches).toEqual([]);
   });
@@ -165,8 +141,8 @@ const DEPTH: Record<string, string> = {
 const field = (out: string, prefix: string, key: string) => new RegExp(`^${prefix}.* ${key}=(\\S+)`, 'm').exec(out)?.[1];
 
 describe('gstack-review-plan dispatches the two readers on the targeted fixtures', () => {
-  // Value: protects=every risk, gate and plain code diff is read by the red team and the outside voice, and a repeat after Step 11 ran by
-  //   the red team; fails_when=any fixture loses one, plans another reader or drops from full depth; seam=bin/gstack-review-plan end to end
+  // Value: protects=every risk, gate and plain code diff is read by the red team and the outside voice, a repeat after Step 11 ran
+  //   included; fails_when=any fixture loses one, plans another reader or drops from full depth; seam=bin/gstack-review-plan end to end
   test('every fixture keeps its depth and both readers; docs keep none', () => {
     expect(Object.keys(DEPTH).sort()).toEqual(Object.keys(FIXTURES).sort());
     for (const [name, f] of Object.entries(FIXTURES)) {
@@ -174,7 +150,7 @@ describe('gstack-review-plan dispatches the two readers on the targeted fixtures
       expect(r.status, `${name}: ${r.stderr}`).toBe(0);
       expect(r.stdout, name).toContain(`REVIEW_DEPTH: ${DEPTH[name]} `);
       const got = r.stdout.split('\n').filter(l => l.startsWith('DISPATCH: ')).map(l => l.split(' ')[1]);
-      expect(got, name).toEqual(name === 'none-docs' ? [] : name === 'gate-repeat' ? ['red-team'] : ['red-team', 'outside-voice']);
+      expect(got, name).toEqual(name === 'none-docs' ? [] : ['red-team', 'outside-voice']);
       expect(field(r.stdout, 'TARGETED:', 'classes'), name).toBe('none');
     }
   }, 180_000);

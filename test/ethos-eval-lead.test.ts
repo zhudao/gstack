@@ -105,21 +105,17 @@ describe('Principle 12: A Failed Evaluation Is an Engineering Lead', () => {
     const qaClaude = read('qa/SKILL.md');
     expect(Buffer.byteLength(qaClaude, 'utf8')).toBeLessThanOrEqual(10_500);
     expect(qaClaude).not.toContain('fail → 1 retry, else revert.');
-    expect(qaClaude).toContain('Rerun regression/probe/happy path; fail → diagnose; churn→revert.');
-    expect(qaClaude).toContain('### 8f. Self-Regulation');
 
     const qaCodex = readCodex('.agents/skills/gstack-qa/SKILL.md');
     expect(qaCodex).not.toContain('fail → 1 retry, else revert.');
-    expect(qaCodex).toContain('Rerun regression/probe/happy path; fail → diagnose; churn→revert.');
 
     for (const [label, text] of [
       ['qa fix-loop claude', read('qa/sections/fix-loop-and-report.md')],
       ['qa fix-loop codex', readCodex('.agents/skills/gstack-qa/sections/fix-loop-and-report.md')],
     ] as const) {
       const n = flat(text);
-      expect(n, label).toContain('### Re-test & Failure-as-Lead Rule (8c)');
-      expect(n, label).toContain('failing check/test count fails to shrink, or the same root cause recurs after testing its premise');
-      expect(n, label).toContain('never override an explicit user hold');
+      expect(n, label).toContain('If it still fails, find out why before you try again; undo a fix that isn\'t getting closer.');
+      expect(n, label).toContain('Never change CI configuration or weaken an existing test.');
     }
   });
 
@@ -167,7 +163,7 @@ describe('Principle 12: A Failed Evaluation Is an Engineering Lead', () => {
     }
   });
 
-  test('ship measure, build-check, review full-workflow, codex, eval-plan, and policy docs remove conflicting failure-path prose', () => {
+  test('ship measure, build-check, codex, eval-plan, and policy docs remove conflicting failure-path prose', () => {
     for (const [label, text] of [
       ['ship measure tmpl', read('ship/sections/measure.md.tmpl')],
       ['ship measure claude', read('ship/sections/measure.md')],
@@ -194,17 +190,6 @@ describe('Principle 12: A Failed Evaluation Is an Engineering Lead', () => {
       expect(n, label).toContain('Never override an explicit user hold.');
     }
 
-    for (const [label, text] of [
-      ['review full-workflow tmpl', read('review/sections/full-workflow.md.tmpl')],
-      ['review full-workflow claude', read('review/sections/full-workflow.md')],
-      ['review full-workflow codex', readCodex('.agents/skills/gstack-review/sections/full-workflow.md')],
-    ] as const) {
-      const n = flat(text);
-      expect(n, label).toContain('Treat recurring defects as an engineering lead');
-      expect(n, label).toContain('separate whether this version can ship from whether the goal is worth pursuing');
-      expect(n, label).toContain('explicit user hold');
-    }
-
     for (const rel of [
       'codex/SKILL.md.tmpl',
       'codex/SKILL.md',
@@ -228,29 +213,28 @@ describe('Principle 12: A Failed Evaluation Is an Engineering Lead', () => {
     ] as const) {
       const n = flat(text);
       expect(n, label).not.toContain('Stop without asking approval if the pilot missed a bar');
-      expect(n, label).toContain('Stop the current run without asking full-run approval on a missed pilot bar, `status=budget_exhausted`, `worst_case_overrun > 0`, or `verdict=exceeds`');
+      expect(n, label).toContain('Stop at a missed bar, `status=budget_exhausted`, `worst_case_overrun > 0`, or `verdict=exceeds`');
       expect(n, label).toContain('pilot release --out <outdir> --attempt <attempt-id>');
       expect(n, label).toContain('never abandon the goal blindly and never lower a bar to manufacture a pass');
       expect(n, label).toContain('keep the failed pilot record and artifacts intact');
-      expect(n, label).toContain('never launch another priced pilot in the same run or unattended without owner approval');
+      expect(n, label).toContain('Never launch another priced pilot in the same run or unattended without owner approval');
       expect(n, label).toContain('remaining budget reduced by prior pilot `worst_case` spend');
       expect(n, label).toContain('treat it as an engineering lead');
     }
 
     const reviewPolicy = flat(read('docs/review-policy.md'));
     expect(reviewPolicy).not.toContain('Two rounds is the hard cap:');
-    expect(reviewPolicy).toContain('Two rounds is the cap** under `review_cap_mode=fixed2` opt-out');
+    expect(reviewPolicy).toContain('gstack counts review rounds and never limits them');
 
     const shipPolicy = flat(read('docs/ship-policy.md'));
     expect(shipPolicy).not.toContain('Step 9.4 and Step 11 both stop at two cumulative rounds across every scope');
-    expect(shipPolicy).toContain('Convergence-gated rounds by default; two rounds is the cap under `fixed2` opt-out');
 
     const skillsDoc = flat(read('docs/skills.md'));
     expect(skillsDoc).not.toContain('It stops after five runs or when the same failure comes back twice');
     expect(skillsDoc).toContain('failing check/error count stops shrinking, or the same root cause recurs after testing its premise');
     expect(skillsDoc).not.toContain('rather than a subagent, two review rounds,');
-    expect(skillsDoc).toContain('check convergence state before stopping a converging loop');
-    expect(skillsDoc).toContain('convergence-gated review loops');
+    expect(skillsDoc).toContain('an advisory warning; rounds have no limit');
+    expect(skillsDoc).toContain('review loops that end when a pass applies no edits');
   });
 
   test('runaway-stopper aligns failed evaluations and stopped runs with Principle 12 while preserving observational-only telemetry', () => {

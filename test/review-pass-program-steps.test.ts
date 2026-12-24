@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { withWorkspace } from '../lib/review-brief';
-import { PARENT_ONLY_QA, type Manifest } from '../lib/review-pass';
+import { type Manifest } from '../lib/review-pass';
 import { ROOT, repo, host, runPass, bin } from './helpers/review-pass-harness';
 
 describe('Capy pass program (fake host, real bins)', () => {
@@ -86,27 +86,6 @@ describe('Capy pass program (fake host, real bins)', () => {
     expect(h.creates.find(c => c.title === 'ship x13p1 audit/plan')!.prompt).toBe(withWorkspace('Plan completion brief', fs.realpathSync(dir)));
   }, 180_000);
 
-  // Value: protects=Step 9.2.1's probes stay the parent's, as its section says, so QA coverage is never a subagent's refusal; fails_when=the
-  //   pass program dispatches a QA extra (C4-36, C5-36: the QA reader refused both passes, "parent-only", and the parent ran the probes after it);
-  //   why_new=extras took any prompt (GST-450); seam=the pass program; no_claim=the parent's probes themselves (DRIVER Phase 4)
-  test('a QA extra, by name or by its section\'s parent-only brief, stops the pass before any reader is created', async () => {
-    const section = fs.readFileSync(path.join(ROOT, 'ship/sections/review-army.md'), 'utf8');
-    expect(section).toContain(PARENT_ONLY_QA);
-    const brief = section.slice(section.indexOf('### Step 9.2.1'), section.indexOf('### Step 9.3'));
-    for (const [name, text] of [['qa', 'QA brief'], ['exploratory', brief]] as const) {
-      const { dir, env } = repo();
-      const out = path.join(dir, '.state/run/p1');
-      fs.mkdirSync(out, { recursive: true });
-      fs.writeFileSync(path.join(out, name + '.prompt.md'), text);
-      const h = host(dir, env);
-      const res = await runPass(h, { base: 'main', out, pass: 'x14p1', planFlags: ['--depth-floor', 'full'],
-        extras: [{ name, prompt_file: path.join(out, name + '.prompt.md'), model: { model_id: 'anthropic/claude-haiku-5-5', reasoning_mode: 'low' } }] });
-      expect([name, res.includes('STOP:'), res.includes("Step 9.2.1 is the parent's report-only discovery"), h.creates.length]).toEqual([name, true, true, 0]);
-    }
-  }, 240_000);
-
-
-
   test('Step 11 records one start per row it logs, even when two rows share a skill (adversarial-review twice)', async () => {
     const { dir, env } = repo();
     const out = path.join(dir, '.state/run/p1');
@@ -181,8 +160,8 @@ describe('Capy pass program (fake host, real bins)', () => {
     expect(m.readers.some(r => r.role === 'fix-check')).toBe(false);
   }, 240_000);
 
-  // Value: protects=a full round 2 run through the Capy program as the driver says (--diff-base RANGE_BASE) gives the Red Team the fix range, and an outside voice that has not run yet the merge base, so it reads the whole PR; once Step 11 ran (--adversarial-ran) no voice reads again;
-  //   fails_when=a pending outside voice reads only the fix range, or a voice that already ran is dispatched again; why_new=GST-3562 part 3 round-1 second-model review (first-time Step 11 voices read only the fix range); seam=none; no_claim=what the readers find
+  // Value: protects=a full round 2 run through the Capy program as the driver says (--diff-base RANGE_BASE) gives the Red Team the fix range, and an outside voice that has not run yet the merge base, so it reads the whole PR; once Step 11 ran (--adversarial-ran) it reads the fix range too;
+  //   fails_when=a pending outside voice reads only the fix range, or one that already ran misses the fix or reads the whole PR again; why_new=GST-3562 part 3 round-1 second-model review (first-time Step 11 voices read only the fix range); seam=none; no_claim=what the readers find
   test('a full round 2 run as the driver says reads the fix range, except a pending outside voice, which reads the merge base', async () => {
     const { dir, env } = repo();
     const sh = (c: string) => spawnSync('bash', ['-c', c], { cwd: dir, env, encoding: 'utf8', timeout: 60_000 });
@@ -192,7 +171,7 @@ describe('Capy pass program (fake host, real bins)', () => {
     type M = { diff_base: string; readers: { role?: string; stage: string; diff_base?: string }[] };
     const at = (m: M, r: { diff_base?: string }) => r.diff_base ?? m.diff_base;
     const planFlags = ['--pass', '1', '--last', 'full', '--fixed-blocking', '--pass1-depth', 'standard', '--range-base', rangeBase];
-    for (const [pass, flags, voiceBases] of [['x22s2', planFlags, [mergeBase]], ['x22s3', [...planFlags, '--adversarial-ran'], []]] as const) {
+    for (const [pass, flags, voiceBases] of [['x22s2', planFlags, [mergeBase]], ['x22s3', [...planFlags, '--adversarial-ran'], [rangeBase]]] as const) {
       const out = path.join(dir, '.state/run', pass);
       const res = await runPass(host(dir, env), { base: 'main', out, pass, diffBase: rangeBase, planFlags: [...flags] as string[] });
       expect(res).toContain('next=full');
@@ -211,7 +190,7 @@ describe('Capy pass program (fake host, real bins)', () => {
     const out = path.join(dir, '.state/run/p1');
     fs.mkdirSync(path.join(dir, '.state/run/parts'), { recursive: true });
     fs.writeFileSync(path.join(dir, '.state/run/parts/state.json'), JSON.stringify({ returned: [] }));
-    const big = host(dir, env, { output: () => 'x'.repeat(15_900) + '\nNO FINDINGS' });
+    const big = host(dir, env, { output: () => 'REVIEW_VERDICT: blocking=0\n' + 'x'.repeat(15_900) + '\nNO FINDINGS' });
     const res = await runPass(big, { base: 'main', out, pass: 'x23p1', planFlags: ['--depth-floor', 'full'] });
     expect(res.length).toBeLessThanOrEqual(32000);
     expect(res.trimEnd().split('\n').at(-1)).toBe('NEXT: judge (Phase 4)');

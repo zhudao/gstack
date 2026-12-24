@@ -49,6 +49,22 @@ beforeAll(async () => {
 }, 120_000);
 afterAll(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
+describe('/gstack-ship test-framework setup is read only in a project without tests', () => {
+  for (const config of ALL_HOST_CONFIGS) {
+    test(`${config.name}: tests.md keeps detection and points at the whole setup file`, () => {
+      const section = (skill: string, file: string) => fs.readFileSync(path.join(skillDir(config, renders.all, skill), 'sections', file), 'utf8');
+      const setupSteps = (text: string) => text.slice(text.indexOf('### B2. Research best practices')).trim();
+      const tests = section('ship', 'tests.md');
+      const setup = section('ship', 'test-bootstrap.md');
+      expect(tests).not.toMatch(/^### B\d/m);
+      expect(tests).toContain('the project has tests. **Do NOT bootstrap.**');
+      expect(tests).toContain(`there is no existing-test evidence at all — bootstrap:** Read ${sectionPath(context(config.name, 'ship'), 'ship', 'test-bootstrap')} in full and follow it, also when the user named the runtime above.`);
+      expect(setup.match(/^### B[\d.]+/gm)).toEqual(['### B2.', '### B3.', '### B4.', '### B4.5.', '### B5.', '### B5.5.', '### B6.', '### B7.', '### B8.']);
+      expect(setupSteps(setup)).toBe(setupSteps(section('design-review', 'test-bootstrap.md')));
+    });
+  }
+});
+
 describe('C4: external section pointers', () => {
   for (const config of EXTERNAL) {
     test(`${config.name}: ship and plan-ceo-review point relative to the installed skill directory`, () => {
@@ -93,8 +109,7 @@ describe('C4: ship, plan-ceo-review, office-hours, design-review and learn are c
     }
     expect(offenders).toEqual([]);
     const codex = ALL_HOST_CONFIGS.find(c => c.name === 'codex')!;
-    expect(fs.readFileSync(path.join(skillDir(codex, renders.all, 'autoplan'), 'plan-eng-review.md'), 'utf8'))
-      .toContain('Read the `review-sections` section inlined in this SKILL.md');
+    expect(fs.readdirSync(skillDir(codex, renders.all, 'autoplan')).filter(f => f.startsWith('plan-'))).toEqual([]);
     const html = fs.readFileSync(path.join(skillDir(codex, renders.all, 'design-html'), 'SKILL.md'), 'utf8');
     expect(html).not.toContain('detector-install-offer.md');
     expect(html).toContain('the user has never answered this. Ask now');

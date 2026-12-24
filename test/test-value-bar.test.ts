@@ -60,8 +60,8 @@ const CONTRACT: Record<TestValueBarMode, { render: string; required: string[]; a
       "find \"${TMPDIR:-/tmp}\" -maxdepth 1 -name 'gstack-base-control.*'",
       'K = `tests_added.length`', 'R = `tests_rejected.length`', 'E = `tests_extended.length`', 'W = `weak_gaps.length`',
       'The gate only asks; it never hard-fails.', `C) These paths don't need tests — mark as intentionally uncovered. ${SWEEP_POINTER}`,
-      'generation slots remaining)', 'A) List the remaining gaps as proposed tests in the PR body',
-      'Take A restricted to true `gaps` within the remaining slots; never edit tests for weak paths there.',
+      '(up to {generation cap} per pass)', 'A) List the remaining gaps as proposed tests in the PR body',
+      'Take A restricted to true `gaps`, one pass after another while allowed; never edit tests for weak paths there.',
     ],
     absent: ['100% coverage is the goal', '20 tests generated max', '30-path/20-test'],
   },
@@ -94,12 +94,12 @@ describe('test value bar render contract', () => {
     }
   });
 
-  test('qa mode names only the invoking skill\'s card location (/qa-only has no 8e.5 record)', () => {
+  test('qa mode names only the invoking skill\'s card location (/qa-only never writes the test)', () => {
     const forSkill = (skillName: string) => generateTestValueBar({ ...ctx, skillName }, ['qa']);
-    expect(forSkill('qa')).toContain('Put it in the 8e.5 record.');
+    expect(forSkill('qa')).toContain('Put it in the report.');
     expect(forSkill('qa')).not.toContain('proposed test');
     expect(forSkill('qa-only')).toContain('Put it under each proposed test.');
-    expect(forSkill('qa-only')).not.toContain('8e.5');
+    expect(forSkill('qa-only')).not.toContain('Put it in the report.');
   });
 
   test('plan and ship coverage audits render the bar at their call site', () => {
@@ -212,19 +212,6 @@ describe('ship parent decision rules', () => {
   });
 });
 
-describe('static review specialist stays in sync', () => {
-  const specialist = read('review/specialists/testing.md');
-  test('questions, catalog, evidence fields, codes, pragma and caller search', () => {
-    const expected = [...QUESTIONS, ...CATALOG, ...REVIEW_EVIDENCE_FIELDS.map(field => `\`${field}\``), RETIREMENT_FIELDS.join(', '),
-      ...REASON_CODES.map(code => `\`${code}\``), `${PRAGMA} reason="<why>"`, CALLER_SEARCH_COMMAND, CALLER_SYMBOL_PATTERN, SWEEP_POINTER,
-      'never an auto-delete', 'stays a coverage gap at its existing severity', 'one INFORMATIONAL line', 'Regression test without red proof',
-      '`no_claim=...`',
-      `test-value-bar.md#${MESSAGES.callerCheckUnavailable.anchor}`];
-    const flat = specialist.replace(/\n/g, ' ').replace(/ +/g, ' ');
-    expect(expected.filter(text => !flat.includes(text.replace(/\n/g, ' '))), `review/specialists/testing.md is out of sync with scripts/resolvers/test-value.ts`).toEqual([]);
-  });
-});
-
 describe('template contracts', () => {
   test('consumers use their mode placeholder and both plan reviews state one contract', () => {
     expect(read('qa/sections/fix-loop-and-report.md.tmpl')).toContain('{{TEST_VALUE_BAR:qa}}');
@@ -307,7 +294,7 @@ describe('docs and registration', () => {
   test('every degraded-mode message has a docs anchor and every rendered pointer resolves', () => {
     const anchors = new Set([...docs.matchAll(/^### ([a-z0-9-]+)$/gm)].map(match => match[1]));
     expect(Object.values(MESSAGES).map(({ anchor }) => anchor).filter(anchor => !anchors.has(anchor))).toEqual([]);
-    const rendered = [shipSection, read('review/specialists/testing.md')].join('\n');
+    const rendered = shipSection;
     const pointers = [...rendered.matchAll(/test-value-bar\.md#([a-z0-9-]+)/g)].map(match => match[1]);
     expect(pointers.length).toBeGreaterThan(5);
     expect(pointers.filter(anchor => !anchors.has(anchor!))).toEqual([]);
@@ -358,7 +345,7 @@ describe('ship-coverage-value weak_gaps grader', () => {
 describe('behavior-first test bootstrap and headless E2E routing', () => {
   const bootstrapSources: [string, string][] = [
     ['generateTestBootstrap', generateTestBootstrap(ctx)],
-    ['ship/sections/tests.md', read('ship/sections/tests.md')],
+    ['ship/sections/{tests,test-bootstrap}.md', read('ship/sections/tests.md') + read('ship/sections/test-bootstrap.md')],
     ['design-review/sections/test-bootstrap.md', read('design-review/sections/test-bootstrap.md')],
   ];
 
