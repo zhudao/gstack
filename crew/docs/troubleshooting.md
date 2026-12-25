@@ -57,7 +57,7 @@ Nothing was written.
 **Fix.** Relay the ruling with `--owner-ref`: `gstack-approvals rule --finding <fp>
 --head <stop head> --reason <why> --words "<exact words>" --by "<who ruled>"
 --owner-ref <thread code>:<message id or timestamp>`. On Capy, the owner and a
-Captain/controller are distinct roles ([captain.md](captain.md#roles)), and neither has a
+Captain/controller are distinct roles, and neither has a
 session on the lane's checkout: shipping past a genuine blocking finding (or anything
 outside delegated crew policy) is a cited owner approval, so `--words`, `--by` and
 `--owner-ref` cite the owner's message; a Captain/controller may rule under its own `--by`
@@ -1747,10 +1747,13 @@ repository's `.gstack/ship-policy.json` before landing such a key.
 ### `PREGATE_SECRETS`
 
 **Meaning.** `gstack-redact` found a HIGH finding, or a MEDIUM finding in the
-`secret` category, in the lines this branch adds.
+`secret` category, in the lines this branch adds, or in a commit that isn't on
+origin yet. The row names the commit and the file; a commit is named even when
+a later one deleted the key, because the push publishes both.
 
-**Fix.** Rotate the credential, remove it from the added lines (history
-included), rerun. Not downgradable. A benign finding (a dummy token, a run id
+**Fix.** Take the credential out of every commit the row names: the row gives
+the git command. A new commit that deletes it is not enough. Rotate it if any
+of those commits was ever pushed. Then rerun. Not downgradable. A benign finding (a dummy token, a run id
 read as a phone number, a vendor's public key) is named in the policy's
 `allowlist` by finding id or non-secret category with a path glob or an
 anchored pattern and a reason ([docs/pregate.md](../../docs/pregate.md#allowlist));
@@ -4654,7 +4657,7 @@ may record a ruled note directly only where the repository's or crew's policy
 explicitly delegates that ruling, while shipping past a genuine blocker (or
 anything touching owner-only boundaries) requires a cited owner approval relayed
 with `--words`, `--by` and `--owner-ref`
-([ruled notes](../../docs/ship-policy.md#ruled-notes), [captain.md](captain.md#roles)).
+([ruled notes](../../docs/ship-policy.md#ruled-notes)).
 
 <a id="stop-unbound"></a>
 ### `STOP_UNBOUND`
