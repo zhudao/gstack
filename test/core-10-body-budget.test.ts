@@ -61,15 +61,9 @@ const SLIMMED_CORE_SKILLS: readonly CoreSkillBudgetSpec[] = [
     name: 'plan-ceo-review',
     codexRelPath: '.agents/skills/gstack-plan-ceo-review/SKILL.md',
     mustContainSkeleton: [
-      '## Philosophy',
-      '## Prime Directives',
-      '## Engineering Preferences',
-      '## Step 0: Nuclear Scope Challenge',
-      'sections/review-sections.md',
-      'EXIT PLAN MODE GATE',
-      '## Section self-check',
+      'gstack-review-log',
     ],
-    mustContainSections: ['sections/review-sections.md'],
+    mustContainSections: [],
   },
   {
     name: 'plan-eng-review',
@@ -84,14 +78,11 @@ const SLIMMED_CORE_SKILLS: readonly CoreSkillBudgetSpec[] = [
     codexRelPath: '.agents/skills/gstack-review/SKILL.md',
     exclPreambleByteBudget: REVIEW_EXCL_PREAMBLE_BYTE_BUDGET,
     mustContainSkeleton: [
-      '## Step 1: Find the diff',
-      '## Security and authority boundaries (mandatory)',
-      'sections/review-army.md',
-      'sections/edge-case-audit.md',
+      '## 2. Independent readers',
+      'sections/repair-check.md',
     ],
     mustContainSections: [
-      'sections/review-army.md',
-      'sections/edge-case-audit.md',
+      'sections/repair-check.md',
     ],
   },
 ];
@@ -102,6 +93,10 @@ function measureExclPreambleBytes(content: string, skillName: string): {
   exclPreambleBytes: number;
   estTokens: number;
 } {
+  if (skillName === 'review') {
+    const totalBytes = Buffer.byteLength(content);
+    return { totalBytes, preambleBytes: 0, exclPreambleBytes: totalBytes, estTokens: Math.ceil(totalBytes / 4) };
+  }
   const preambleStart = content.indexOf(PREAMBLE_START_MARKER);
   expect(preambleStart, `${skillName}: missing shared preamble header`).toBeGreaterThan(-1);
 

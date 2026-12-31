@@ -11,7 +11,7 @@
  * namespace (#2879). Instruction-only hosts must change nothing.
  */
 import { afterAll, afterEach, describe, expect, test } from 'bun:test';
-import { accessSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { accessSync, appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ALL_HOST_CONFIGS } from '../hosts/index';
 import { cleanupFixtures, cleanupSeed, makeFixture, makeSource, put, registryRows, runSetup, setVersion, tree } from './helpers/install-fixture';
@@ -39,6 +39,9 @@ const ALL_DISCOVERY_DIRS = [...Object.values(DISCOVERY), '.agents/skills', '.her
 /** Harness hosts (install.registration 'harness') register through gstack-harness: test/harness-register.test.ts certifies them. */
 const installable = ALL_HOST_CONFIGS.filter(c => c.tier !== 'instruction-only' && c.install.registration !== 'harness').map(c => c.name);
 const instructionOnly = ALL_HOST_CONFIGS.filter(c => c.tier === 'instruction-only').map(c => c.name);
+
+/** How many skills a plain install has, before the updater and the root router. */
+const CORE: number = JSON.parse(readFileSync(join(import.meta.dir, '../packs/skill-packs.json'), 'utf8')).packs.core.skills.length;
 
 function skillNames(dir: string): string[] {
   const names: string[] = [];
@@ -147,9 +150,9 @@ describe.skipIf(process.platform === 'win32')('host conformance kit', () => {
       const dest = join(f.home, DISCOVERY[host]);
       const names = skillNames(dest);
       // GST-4723 / B1.1: default ./setup installs core + always-enabled gstack-upgrade + root router
-      // (12 entries on external hosts; 13 on Claude where _gstack-command sits beside gstack).
-      expect(names.length, `${host} default core skills in ${dest}: ${names.join(', ')}`).toBeGreaterThanOrEqual(11);
-      expect(names.length, `${host} default install leaked non-core skills in ${dest}: ${names.join(', ')}`).toBeLessThanOrEqual(host === 'claude' ? 13 : 12);
+      // (core + 2 entries on external hosts; one more on Claude where _gstack-command sits beside gstack).
+      expect(names.length, `${host} default core skills in ${dest}: ${names.join(', ')}`).toBeGreaterThanOrEqual(CORE + 1);
+      expect(names.length, `${host} default install leaked non-core skills in ${dest}: ${names.join(', ')}`).toBeLessThanOrEqual(CORE + (host === 'claude' ? 3 : 2));
       expect(new Set(names).size, `duplicate skill names in ${dest}`).toBe(names.length);
       for (const other of ALL_DISCOVERY_DIRS.filter(d => d !== DISCOVERY[host])) {
         expect(existsSync(join(f.home, other)), `${host} install created ${other}`).toBe(false);
@@ -259,7 +262,7 @@ describe.skipIf(process.platform === 'win32')('host conformance kit', () => {
     const router = join(f.home, '.codex/skills/gstack/SKILL.md');
     rmSync(router);
     symlinkSync(join(src, '.agents/skills/gstack/SKILL.md'), router);
-    rmSync(join(src, '.agents/skills/gstack-plan-ceo-review/sections/review-sections.md'));
+    rmSync(join(src, '.agents/skills/gstack-office-hours/sections/alternatives.md'));
     const status = runSetup(f, join(src, 'setup'), ['--status']);
     // A1: broken section links make --status exit 1 instead of always 0.
     expect(status.status).toBe(1);
@@ -275,15 +278,16 @@ describe.skipIf(process.platform === 'win32')('host conformance kit', () => {
   test('--status checks a carved Claude skill\'s bare section pointers through its symlinked sections/', () => {
     const f = makeFixture();
     const src = makeSource(f, join(f.dir, 'gstack'));
+    // The skill names this section by full path; add a bare `sections/` pointer to it. Both must count.
+    appendFileSync(join(src, 'office-hours/SKILL.md'), '\nRead `sections/alternatives.md` once more before the approval.\n');
     expect(runSetup(f, join(src, 'setup'), ['--host', 'claude']).status).toBe(0);
-    const sections = join(f.home, '.claude/skills/plan-ceo-review/sections');
+    const sections = join(f.home, '.claude/skills/office-hours/sections');
     expect(lstatSync(sections).isSymbolicLink(), sections).toBe(true);
-    expect(readFileSync(join(f.home, '.claude/skills/plan-ceo-review/SKILL.md'), 'utf8')).toContain('sections/review-sections.md');
-    // The skill names this section twice: once by full path, once as a bare `sections/` pointer. Both must count.
-    rmSync(join(src, 'plan-ceo-review/sections/review-sections.md'));
+    expect(readFileSync(join(f.home, '.claude/skills/office-hours/SKILL.md'), 'utf8')).toContain('sections/alternatives.md');
+    rmSync(join(src, 'office-hours/sections/alternatives.md'));
     const status = runSetup(f, join(src, 'setup'), ['--status']);
     expect(status.status, status.stdout + status.stderr).toBe(1);
-    expect(status.stdout).toMatch(/claude global: [^\n]*section links: 2 of \d+ broken \(first: plan-ceo-review\/SKILL\.md names \S*sections\/review-sections\.md\)/);
+    expect(status.stdout).toMatch(/claude global: [^\n]*section links: 2 of \d+ broken \(first: office-hours\/SKILL\.md names \S*sections\/alternatives\.md\)/);
   }, 60_000);
 
   test('--status resolves relative sibling section pointers in a --prefix Claude install (#4164)', () => {
@@ -461,13 +465,13 @@ describe.skipIf(process.platform === 'win32')('host conformance kit', () => {
       const render = row[8];
       expect(render).toStartWith(join(f.home, '.gstack/render/installs/claude-'));
       renders.add(render);
-      const md = join(skills, 'review/SKILL.md');
-      expect(realpathSync(md)).toBe(join(realpathSync(render), 'review/SKILL.md'));
+      const md = join(skills, 'plan-ceo-review/SKILL.md');
+      expect(realpathSync(md)).toBe(join(realpathSync(render), 'plan-ceo-review/SKILL.md'));
       const text = readSkillStartup(md);
       expect(text).not.toContain('~/.claude/skills/gstack/');
       const start = fence(text, '## Preamble');
       const named = start.slice(0, start.indexOf('/bin/gstack-skill-start'));
-      expect(start).toBe(`${named}/bin/gstack-skill-start --skill "review" --model "claude"`);
+      expect(start).toBe(`${named}/bin/gstack-skill-start --skill "plan-ceo-review" --model "claude"`);
       expect(named).toMatch(/^\/[A-Za-z0-9_.@+\/-]+$/);
       expect(realpathSync(named)).toBe(realpathSync(root));
       expect(named === root).toBe(!/\s/.test(root));
@@ -479,12 +483,12 @@ describe.skipIf(process.platform === 'win32')('host conformance kit', () => {
     }
     expect(renders.size).toBe(2);
     // The tracked render stays portable; no default install was created.
-    expect(readFileSync(join(renamed, 'review/SKILL.md'), 'utf8')).toContain('~/.claude/skills/gstack/bin/gstack-skill-start --skill "review"');
+    expect(readFileSync(join(renamed, 'plan-ceo-review/SKILL.md'), 'utf8')).toContain('~/.claude/skills/gstack/bin/gstack-skill-start --skill "plan-ceo-review"');
     expect(existsSync(join(f.home, '.claude/skills/gstack'))).toBe(false);
     // A later relink keeps serving the recorded render.
     const relink = Bun.spawnSync(['bash', join(renamed, 'bin/gstack-relink')], { cwd: f.home, env: f.env, timeout: 60_000 });
     expect(relink.exitCode, relink.stderr.toString()).toBe(0);
-    expect(realpathSync(join(f.home, '.claude/skills/review/SKILL.md')).startsWith(realpathSync(join(f.home, '.gstack/render/installs')))).toBe(true);
+    expect(realpathSync(join(f.home, '.claude/skills/plan-ceo-review/SKILL.md')).startsWith(realpathSync(join(f.home, '.gstack/render/installs')))).toBe(true);
   }, 120_000);
 
   test('CLAUDE_CONFIG_DIR and CODEX_HOME installs name their own roots (#1882, #2906)', () => {
@@ -497,11 +501,11 @@ describe.skipIf(process.platform === 'win32')('host conformance kit', () => {
       const r = runSetup(f, join(src, 'setup'), ['--host', host], { cwd: src, env });
       expect(r.status, r.stdout + r.stderr).toBe(0);
     }
-    const claude = readFileSync(join(config, 'skills/review/SKILL.md'), 'utf8');
-    expect(claude).toContain(`\n${src}/bin/gstack-skill-start --skill "review" --model "claude"\n`);
-    const codex = readFileSync(join(codexHome, 'skills/gstack-review/SKILL.md'), 'utf8');
-    expect(codex).toContain(`"${codexHome}/skills/gstack/bin/gstack-skill-start" --skill "review"`);
-    expect(readFileSync(join(codexHome, 'skills/gstack-review/sections/edge-case-audit.md'), 'utf8')).toContain(`GSTACK_ROOT="${codexHome}/skills/gstack"`);
+    const claude = readFileSync(join(config, 'skills/plan-ceo-review/SKILL.md'), 'utf8');
+    expect(claude).toContain(`\n${src}/bin/gstack-skill-start --skill "plan-ceo-review" --model "claude"\n`);
+    const codex = readFileSync(join(codexHome, 'skills/gstack-plan-ceo-review/SKILL.md'), 'utf8');
+    expect(codex).toContain(`"${codexHome}/skills/gstack/bin/gstack-skill-start" --skill "plan-ceo-review"`);
+    expect(readFileSync(join(codexHome, 'skills/gstack-review/SKILL.md'), 'utf8')).toContain(`GSTACK_ROOT="${codexHome}/skills/gstack"`);
     expect(realpathSync(join(codexHome, 'skills/gstack/bin'))).toBe(realpathSync(join(src, 'bin')));
     const rows = registryRows(f);
     expect(rows.map(r => [r[0], r[8].startsWith(join(f.home, '.gstack/render/installs/'))]).sort()).toEqual([['claude', true], ['codex', true]]);

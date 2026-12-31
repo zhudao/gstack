@@ -39,7 +39,6 @@ export const IDENTIFIER_PLACEHOLDERS: Record<string, IdentifierGrammar> = {
   '<never-ask|always-ask|ask-only-for-one-way>': { grammar: oneOf('never-ask', 'always-ask', 'ask-only-for-one-way'), what: 'question preference' },
   '<pref>': { grammar: oneOf('never-ask', 'always-ask', 'ask-only-for-one-way'), what: 'question preference' },
   '<clean|flagged>': { grammar: oneOf('clean', 'flagged'), what: 'semantic review outcome' },
-  '<N|null>': { grammar: /^(?:[0-9]+(?:\.[0-9]+)?|null)$/, what: 'health score or null' },
   '<fix|fp|already-fixed>': { grammar: oneOf('fix', 'fp', 'already-fixed'), what: 'review-bot triage outcome' },
   '<category>': { grammar: oneOf('race-condition', 'null-check', 'error-handling', 'style', 'type-safety', 'security', 'performance', 'correctness', 'other'), what: 'review-bot finding category (CATEGORIES in lib/review-bots.ts)' },
   '<effort-level>': { grammar: /^[a-z]*$/, what: "the request's /codex --effort level, or empty for none (the probe validates the level)", quoted: true },
@@ -76,21 +75,12 @@ export const IDENTIFIER_PLACEHOLDERS: Record<string, IdentifierGrammar> = {
   '<actual-harness>': { grammar: oneOf('claude', 'codex'), what: 'harness name' },
   '<picked-models>': { grammar: /^[A-Za-z0-9._:,-]+$/, what: 'comma-separated model ids' },
 
-  // Dates.
-  '<today>': { grammar: DATE, what: 'YYYY-MM-DD' },
-  '<start_date>': { grammar: DATE, what: 'YYYY-MM-DD' },
-  '<since>': { grammar: /^[0-9]+[dhwm]$|^[0-9]{4}-[0-9]{2}-[0-9]{2}$/, what: 'retro window (7d, 24h, 2w) or date' },
-  '<window>': { grammar: /^[0-9]+[dhwm]$/, what: 'retro window (7d, 24h, 2w)' },
-  '<window-days>': { grammar: NUM, what: 'retro window in whole days' },
-
   // Git refs. Branch names from remote data travel as data (ENG-8), never through this list.
   '<base>': { grammar: REF, what: 'base branch detected by the skill' },
-  '<default>': { grammar: REF, what: 'default branch detected by the skill' },
   '<tested-sha>': { grammar: /^[0-9a-f]{40}$/, what: 'the full commit the tests ran on' },
   '<head-sha>': { grammar: /^[0-9a-f]{40}$/, what: 'the full commit that was read and will be merged' },
   '<owner/name>': { grammar: /^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9._-]+$/, what: 'GitHub repository' },
   '<merge-flag>': { grammar: oneOf('--squash', '--merge', '--rebase'), what: "the project's way of merging" },
-  '<detected-base-branch>': { grammar: REF, what: 'base branch detected by the skill' },
 
   // Paths printed by earlier gstack blocks or chosen by the skill.
   '<title-file-name>': { grammar: ID, what: 'basename of the mktemp title file printed by the previous block' },
@@ -122,8 +112,6 @@ export const IDENTIFIER_PLACEHOLDERS: Record<string, IdentifierGrammar> = {
   '<labels-path>': { grammar: PATH, what: 'hand-label JSONL file path' },
   '<sketch-dir>': { grammar: PATH, what: 'sketch directory printed by an earlier block' },
   '<motion-dir>': { grammar: PATH, what: 'run directory printed by the /design-motion Step 0 MOTION_DIR line' },
-  '<source-file-under-test>': { grammar: PATH, what: 'source file path' },
-  '<scope>': { grammar: PATHS, what: 'path or glob', list: true },
 
 
   // Quoted-only values: URLs, selectors, search words and commands.
@@ -137,7 +125,6 @@ export const IDENTIFIER_PLACEHOLDERS: Record<string, IdentifierGrammar> = {
   '<keyword1>': { grammar: QUOTED, what: 'search word', quoted: true },
   '<keyword2>': { grammar: QUOTED, what: 'search word', quoted: true },
   '<keyword3>': { grammar: QUOTED, what: 'search word', quoted: true },
-  '<tests>': { grammar: QUOTED, what: 'test command', quoted: true },
 
   // External-host renders: Claude Code outside voice and the gbrain page save.
   '<gstack-runtime-root>': { grammar: QUOTED, what: 'installed runtime path', quoted: true },

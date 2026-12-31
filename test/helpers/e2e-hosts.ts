@@ -51,9 +51,6 @@ const ADAPTER_ONLY: readonly string[] = [
   'plan-design-review-no-ui-scope',
   'plan-tune-inspect',
   'retro-base-branch',
-  'review-army-json-findings',
-  'review-army-migration-safety',
-  'review-army-quality-score',
   'review-base-branch',
   'review-enum-completeness',
   'review-sql-injection',
@@ -72,15 +69,14 @@ const ADAPTER_ONLY: readonly string[] = [
 ];
 
 const CLAUDE_ONLY: Readonly<Record<ClaudeOnlyReason, readonly string[]>> = {
-  pty: ['office-hours-auto-mode', 'plan-ceo-finding-floor', 'plan-ceo-review-plan-mode',
-    'plan-design-with-ui-scope', 'plan-devex-finding-floor', 'plan-devex-review-plan-mode', 'plan-mode-no-op'],
+  pty: ['office-hours-auto-mode', 'plan-design-with-ui-scope', 'plan-mode-no-op'],
   sdk: ['auq-format-gate'],
-  subagents: ['review-army-perf-n-plus-one'],
+  subagents: [],
   'skill-tool': ['skillify-approval-reject', 'skillify-happy-path', 'skillify-provenance-refusal'],
   hermetic: ['hermetic-canary', 'hermetic-sentinel'],
   'self-host': ['safety-codex-consult-embed'],
   rework: ['review-dashboard-via', 'review-gate-integrity',
-    'shared-libs-read-only', 'shared-libs-unsupported-git'],
+    'shared-libs-read-only'],
   'host-neutral': ['timeline-event-flow'],
 };
 

@@ -11,7 +11,7 @@ This is a "watch for feature bloat" guardrail, not a hard gate. Modern flagship
 models have 200K-1M context windows, so 40K is 4-20% of window, and prompt caching
 makes the marginal cost of larger skills small. The ceiling exists to catch runaway
 preamble/resolver growth, not to force compression on carefully-tuned big skills
-(`ship`, `plan-ceo-review`, `office-hours` legitimately pack 25-35K tokens of
+(`ship`, `office-hours` legitimately pack 25-35K tokens of
 behavior). If you blow past 40K, the right fix is usually: (1) look at WHAT grew,
 (2) if one resolver added 10K+ in a single PR, question whether it belongs inline
 or as a reference doc, (3) only compress carefully-tuned prose as a last resort —
@@ -222,5 +222,4 @@ but removing the worktree removes them too, so read the `ignored:<n>` count
 before you do. A squash-merged branch is never an ancestor of the base, so read
 `MERGED` together with `PR`. The audit only reads, apart from a best-effort fetch
 of the base ref that `--no-fetch` skips; removing a worktree
-(`git worktree remove <path>`) stays your call after the table. `/landing-report` points at it when the sibling table shows
-stale worktrees.
+(`git worktree remove <path>`) stays your call after the table.

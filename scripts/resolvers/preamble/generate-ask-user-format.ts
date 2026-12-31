@@ -4,7 +4,7 @@ import { RECOVERABLE_SPEED_CARD_GUIDANCE, RECOVERABLE_SPEED_CARD_SELF_CHECK } fr
 export function generateAskUserFormat(ctx: TemplateContext): string {
   // Q3 (#2719, PR #2729): office-hours asks open-ended diagnostic questions, which have no option set.
   const openQuestions = ctx.skillName === 'office-hours';
-  const planReview = ['plan-ceo-review', 'plan-design-review', 'plan-devex-review'].includes(ctx.skillName);
+  const planReview = ['plan-ceo-review', 'plan-design-review'].includes(ctx.skillName);
   return `## AskUserQuestion Format
 
 ### Tool resolution (read first)
@@ -70,7 +70,7 @@ ${RECOVERABLE_SPEED_CARD_GUIDANCE}
 
 Completeness: use \`Completeness: N/10\` only when options differ in coverage. 10 = complete, 7 = happy path, 3 = shortcut. If options differ in kind, write: \`Note: options differ in kind, not coverage — no completeness score.\`
 
-Accepted shortcuts leave a trail: when the user selects an option that is BOTH Completeness ≤ 7 AND a durable-scope call (architecture or scope-cut, never a turn-level choice), log it via \`gstack-decision-log\` with the ceiling and the upgrade trigger in the rationale, and, while implementing that option (same edit, no follow-up question), mark each cut corner in code with \`gstack-shortcut(dec-<id>): <ceiling>, upgrade when <trigger>\` in the language's comment syntax. Never agent-initiated: the marker exists only downstream of the user's explicit choice. /retro harvests these into a debt ledger, joined on the decision id.
+Accepted shortcuts leave a trail: when the user selects an option that is BOTH Completeness ≤ 7 AND a durable-scope call (architecture or scope-cut, never a turn-level choice), log it via \`gstack-decision-log\` with the ceiling and the upgrade trigger in the rationale, and, while implementing that option (same edit, no follow-up question), mark each cut corner in code with \`gstack-shortcut(dec-<id>): <ceiling>, upgrade when <trigger>\` in the language's comment syntax. Never agent-initiated: the marker exists only downstream of the user's explicit choice.
 
 \`Pros / cons:\` in question text; descriptions use literal ✅/❌ bullets, not Pro:/Con:. Each real option: ≥2 pros and ≥1 con, ≥40 chars each. One-way/destructive escape: \`✅ No cons — this is a hard-stop choice\`.
 

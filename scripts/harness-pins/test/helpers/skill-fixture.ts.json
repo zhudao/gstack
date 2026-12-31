@@ -1,1 +1,1 @@
-{"blob":"d505b187c2283c3cee0ff1b7d390d7da82d6dcce","since":11,"nonBehavioral":"Removes the cases whose files were deleted and names the new /review section headings; every other case launches and is judged as before"}
+{"blob":"fd023ed0d4e838881b68166b0ae8d284048c80a6","since":11,"nonBehavioral":"Main dropped the /retro section list; /review's last section is picked by its new heading, 6 instead of 5. How a run is judged is unchanged."}

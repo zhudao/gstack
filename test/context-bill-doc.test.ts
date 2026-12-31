@@ -112,7 +112,6 @@ describe("docs/context-bill.md content & determinism", () => {
     expect(tableData.topHeavyFullRun.length).toBeGreaterThan(0);
     const reviewRow = tableData.rows.find((r) => r.id === "review")!;
     expect(reviewRow.fullRunBytes).toBeGreaterThan(reviewRow.invokedBytes);
-    expect(reviewRow.fullRunExtraRefs).toBeGreaterThan(0);
     const captainSkill = buildBill(ROOT).skills.find((s) => s.name === "captain")!;
     expect(captainSkill.fullRunExtraRefs).toEqual([]);
     const makePdfRow = tableData.rows.find((r) => r.id === "make-pdf")!;
@@ -295,7 +294,7 @@ describe("forced preamble detection, packs manifest, and CLI workflows", () => {
       const fallback = loadSkillPackCatalog(tmp);
       expect(fallback.source).toBe("built-in core fallback");
       expect(fallback.coreSkills.has("ship")).toBe(true);
-      expect(fallback.coreSkills.size).toBe(10);
+      expect(fallback.coreSkills.size).toBe(11);
 
       const packsDir = path.join(tmp, "packs");
       fs.mkdirSync(packsDir, { recursive: true });

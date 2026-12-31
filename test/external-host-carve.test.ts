@@ -1,5 +1,5 @@
 /**
- * C4 (#2777): ship, plan-ceo-review, and office-hours are carved on every host, and no
+ * C4 (#2777): ship and office-hours are carved on every host, and no
  * generated SKILL.md exceeds 160,000 UTF-8 bytes on any host or model overlay
  * setup can select. Carved sections on external hosts are pointed at relative
  * to the installed skill directory: `$GSTACK_ROOT/<skill>/sections/...` does
@@ -51,11 +51,11 @@ afterAll(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
 describe('C4: external section pointers', () => {
   for (const config of EXTERNAL) {
-    test(`${config.name}: ship and plan-ceo-review point relative to the installed skill directory`, () => {
+    test(`${config.name}: ship and office-hours point relative to the installed skill directory`, () => {
       expect(sectionPath(context(config.name, 'ship'), 'ship', 'apple-release'))
         .toBe('`sections/apple-release.md` relative to the installed `gstack-ship` SKILL.md directory');
-      expect(sectionPath(context(config.name, 'plan-ceo-review'), 'plan-ceo-review', 'review-sections'))
-        .toBe('`sections/review-sections.md` relative to the installed `gstack-plan-ceo-review` SKILL.md directory');
+      expect(sectionPath(context(config.name, 'office-hours'), 'office-hours', 'premises'))
+        .toBe('`sections/premises.md` relative to the installed `gstack-office-hours` SKILL.md directory');
       expect(sectionPath(context(config.name, 'ship'), 'ship', 'apple-release')).not.toContain('$GSTACK_ROOT');
     });
   }
@@ -65,10 +65,10 @@ describe('C4: external section pointers', () => {
   });
 });
 
-describe('C4: plan-ceo-review, office-hours and learn are carved on every external host', () => {
+describe('C4: office-hours and learn are carved on every external host', () => {
   for (const config of EXTERNAL) {
     test(`${config.name}: every pointer in the carved skill resolves to a generated section file`, () => {
-      for (const skill of ['plan-ceo-review', 'office-hours', 'learn']) {
+      for (const skill of ['office-hours', 'learn', 'benchmark']) {
         expect(usesLazySections(config.name, skill)).toBe(true);
         const dir = skillDir(config, renders.all, skill);
         const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, skill, 'sections', 'manifest.json'), 'utf8')) as { sections: Array<{ file: string }> };
@@ -126,18 +126,16 @@ describe('C4: plan-ceo-review, office-hours and learn are carved on every extern
         expect(tasteText).toContain('GSTACK_ROOT=');
       }
       const reviewText = fs.readFileSync(path.join(skillDir(config, renders.all, 'review'), 'SKILL.md'), 'utf8');
-      expect(reviewText, `${config.name}: missing base-refresh helper`).toContain('gstack-review-precision base-refresh <base>');
-      expect(reviewText, `${config.name}: missing offline flag hint`).toContain('(offline: `GSTACK_OFFLINE=1`)');
+      expect(reviewText, `${config.name}: missing substitution-free base-refresh helper`).toContain('gstack-review-precision base-refresh <base>');
     }
   });
 
-  test('codex: the autoplan methodology loader accepts the carved plan-ceo-review install', () => {
+  test('codex: the autoplan methodology loader accepts the installed plan-ceo-review', () => {
     const codex = ALL_HOST_CONFIGS.find(c => c.name === 'codex')!;
     const restore = path.join(tmp, 'restore.md');
     fs.writeFileSync(restore, '# plan\n');
     const prepared = prepareMethodology('ceo', path.join(skillDir(codex, renders.all, 'plan-ceo-review'), 'SKILL.md'), restore);
     const methodology = fs.readFileSync(prepared.methodologyPath, 'utf8');
-    expect(methodology).toContain('sections/review-sections.md');
     expect(methodology).toContain('## Review Sections');
   });
 });

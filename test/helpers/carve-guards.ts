@@ -117,29 +117,6 @@ export const CARVE_GUARDS: Record<string, CarveGuard> = {
     minUnionBytes: 12_000,
     mustContain: ['VERSION', 'changelog', 'review', 'merge', 'pull request'],
   },
-  'plan-ceo-review': {
-    skill: 'plan-ceo-review',
-    expectedSections: ['review-sections.md'],
-    requiredReads: ['review-sections.md'],
-    scenario:
-      'Review the plan in PLAN.md. Hold the current scope (HOLD SCOPE mode) — do not challenge or expand scope. Run the full CEO review and produce the review report.',
-    staticInvariants: {
-      mustStayInSkeleton: ['## Step 0: Nuclear Scope Challenge'],
-      mustMoveToSection: ['### Section 1: Architecture Review', '## Mode Quick Reference'],
-      gateAfterStop: 'EXIT PLAN MODE GATE',
-    },
-    behavioral: 'external',
-    externalTest: 'test/skill-e2e-plan-ceo-review-section-loading.test.ts',
-    // v1.65 merge: provisional larger-of-both-waves budget; re-measured below.
-        // Fork port wave 2 (#703): the repo-doc-preference block in the design
-    // check grew every plan-review skeleton ~0.7KB. Measured values noted.
-    maxSkeletonBytes: 10_200, // GST-4793 / B1.2c (2026-12-01): progressive-disclosure slim-down of /plan-ceo-review (excl. shared preamble 7,538 B / 1,885 est. tok <= 2,000 tok; total measured 9,673 B; was 61_239). // GSTA-902 (2026-11-28, Garry "do it" on GST-4130 B via GStack Minder): public-only mode (#4812) makes the shared Aside probe skip Aside when BROWSE_PUBLIC_ONLY is on, because Aside is not guarded; measured on the tree; was 61_146. Before that: GSTA-803 (2026-11-22, Captain GStack Minder ruling D1): user-reported fix #4366, the Aside probe reports a closed app; #3924 changes only the /codex skill; was 61_056. Before that: GST-3157 (2026-11-19, Garry "Do it" on I1): Claude Code skills load the shared preamble and the start output at load time; was 60_712. GSTA-96 hoist (2026-10-26): lowered from 81_000 by the shared preamble that moved to sections/preamble.md, keeping the pre-hoist headroom of 273 bytes; measured 60,439. Before: + depth-specific output and 0H/0I feasibility boundary clarity + the Aside probe's failure reason; measured 80,111. + W1 guarded state-root resolution (`eval gstack-paths; : "${GSTACK_STATE_ROOT:?…}"`) in the Context Recovery preamble, the eureka log and each state-writing bash block; measured 80,649 (2026-09-30); + the same guard in the CEO spec-review metrics block; measured 80,812 (2026-09-30). + Oct 10 multi-agent wave PR D1 (reality rows): the 0A/0B reality-rows block (bin command, tier 1 row ids, the REALITY: line grammar, the unattended rule); measured skeleton 80,916 (2026-10-10).
-    minUnionBytes: 123_600, // token-reduction Phases 1-2 (v1.69.x branch): preamble bash -> bin/gstack-skill-start, onboarding -> gated emission; measured union 137,346
-    mustContain: ['SCOPE EXPANSION', 'SELECTIVE EXPANSION', 'HOLD SCOPE', 'SCOPE REDUCTION'],
-    // Default-on Codex outside-voice (codexPreflight block + CODEX_MODE branch
-    // prose replacing the smaller opt-in question) lands this ~5.2% over baseline.
-    maxSizeRatio: 1.1026, // GSTA-902 (2026-11-28, Garry "do it" on GST-4130 B via GStack Minder): public-only mode (#4812) makes the shared Aside probe skip Aside when BROWSE_PUBLIC_ONLY is on, because Aside is not guarded; measured on the tree; was 1.1020. Before that: GSTA-812 (2026-11-22, Captain GStack Minder ruling A, extended to every skill carrying the shared boundary): #3924, the shared second-model boundary reads the repo agents/ folder, +90 bytes; was 1.1014. Before that: GSTA-803 (2026-11-22, Captain GStack Minder ruling D1): user-reported fix #4366, the Aside probe reports a closed app; #3924 changes only the /codex skill; was 1.1008. Before that: GST-3157 (2026-11-19, Garry "Do it" on I1): Claude Code skills load the shared preamble and the start output at load time; was 1.1006. + the Aside probe's failure reason; measured 1.0803 + Oct 10 multi-agent wave PR D1 (reality rows): 0A/0B block in the skeleton, the Reality rows required output, the Completion Summary row and the checklist row; measured 165,042 / 151,747 = 1.0876 (2026-10-10). + GSTA-96 shared-preamble hoist (owner-approved raise, Garry 2026-10-25: "do it"): the union now holds sections/preamble.md, so a fresh invocation reads the pointer plus the shared file; measured 166,899 / 151,747 = 1.0999 (2026-10-25). + GSTA-96 completeness rewording (#3425, Garry 2026-10-25: "1/ yes fix this") merged into the hoist (#3434): the COMPLETENESS IS COVERAGE bullet replaces COMPLETENESS IS CHEAP, +106 bytes under the same "do it" (parity caps to measured size); measured 167,012 / 151,747 = 1.1006 (2026-10-26). Before: 1.088.
-  },
   'plan-design-review': {
     skill: 'plan-design-review',
     expectedSections: ['review-sections.md'],
@@ -164,32 +141,6 @@ export const CARVE_GUARDS: Record<string, CarveGuard> = {
     minUnionBytes: 97_700, // gstack-base-branch replaced the written-out base branch steps; measured union 98,518, was 99_200
     mustContain: ['design', 'visual'],
     maxSizeRatio: 1.12, // D1 1.104 + main's ~0.008
-  },
-  'plan-devex-review': {
-    skill: 'plan-devex-review',
-    expectedSections: ['review-sections.md'],
-    requiredReads: ['review-sections.md'],
-    scenario:
-      'Review the plan in PLAN.md for developer experience. Accept the current scope. Run the full DX review passes and produce the review report.',
-    staticInvariants: {
-      mustStayInSkeleton: [],
-      mustMoveToSection: ['### Pass 1: Getting Started Experience'],
-      gateAfterStop: 'EXIT PLAN MODE GATE',
-    },
-    behavioral: 'plan',
-    // +Conductor AUQ-default-prose rule + one-way/destructive prose safety +
-    // continuation protocol in the always-loaded AskUserQuestion Format section.
-    // v1.2.0 activation lift: first-run-guidance section in the shared preamble.
-        // Fork port wave 2 (#703): the repo-doc-preference block in the design
-    // check grew every plan-review skeleton ~0.7KB. Measured values noted.
-    // #2499 project-scope MCP jq in the brain-sync block grew every tier-2+
-    // skeleton ~1.5KB (entry resolution emitted once per SKILL.md).
-    maxSkeletonBytes: 48_151, // GSTA-96 hoist (2026-10-26): lowered from 68_550 by the shared preamble that moved to sections/preamble.md, keeping the pre-hoist headroom of 1,362 bytes; measured 46,789. Before: + v2.0 {{ASIDE_RESEARCH}} (Aside first, WebSearch fallback) + the Aside probe's failure reason; measured 68_544
-    minUnionBytes: 99_700, // token-reduction Phases 1-2 (v1.69.x branch); measured union 110,833
-    mustContain: ['developer experience', 'Getting Started'],
-    // Default-on Codex outside-voice (codexPreflight block + CODEX_MODE branch
-    // prose replacing the smaller opt-in question) lands this ~5.7% over baseline.
-    maxSizeRatio: 1.0922, // GSTA-902 (2026-11-28, Garry "do it" on GST-4130 B via GStack Minder): public-only mode (#4812) makes the shared Aside probe skip Aside when BROWSE_PUBLIC_ONLY is on, because Aside is not guarded; measured on the tree; was 1.0913. Before that: GST-3654 (2026-11-24, Garry "Do it" on B1): /ship installs as /gstack-ship because Claude Code keeps the name ship for its own built-in (#4775), so each line that names it grows by 7 bytes; was 1.0912. Before that: GSTA-812 (2026-11-22, Captain GStack Minder ruling A, extended to every skill carrying the shared boundary): #3924, the shared second-model boundary reads the repo agents/ folder, +90 bytes; was 1.0911. Before that: + GSTA-96 shared-preamble hoist (owner-approved raise, Garry 2026-10-25: "do it"): the union now holds sections/preamble.md, so a fresh invocation reads the pointer plus the shared file; measured 136,646 / 125,243 = 1.0910 (2026-10-25). Before: 1.08.
   },
   'office-hours': {
     skill: 'office-hours',
@@ -307,28 +258,32 @@ do not launch the downstream skill or open a browser.`,
   // ── Token-reduction Phase 4 wave 1 (v1.69.x branch) ──────────────────────
   review: {
     skill: 'review',
-    expectedSections: ['review-army.md', 'edge-case-audit.md'],
-    requiredReads: ['review-army.md'],
+    noPreamble: true,
+    expectedSections: ['repair-check.md'],
+    requiredReads: ['repair-check.md'],
     scenario:
-      "The working tree has a real diff against the base branch (assume Step 1's git checks passed). The person asked for /review with a red team. Run the /review flow: read the diff, then the red team's cross-cutting review — do that read yourself instead of launching a subagent. Produce the review report. Do NOT commit, push, or create a PR.",
+      "The working tree has a real diff against the base branch, and /review has already repaired two serious bugs in it. Do step 5 of /review now: read the prompt for the reader of the repair and report exactly what you would give that reader and which command you would run. Run no reader and change no file. Do NOT commit, push, or create a PR.",
     staticInvariants: {
       mustStayInSkeleton: [
-        '## Security and authority boundaries (mandatory)',
-        '## Step 1: Find the diff',
-        '## Step 3: Review it',
-        '## Step 4: Two more readers, for harm that can\'t be undone or when asked',
-        '## Step 5: Fix',
-        '## Step 5.8: Record and report',
+        '## 1. Load the change',
+        '## 2. Independent readers',
+        '## 3. Can a revert undo it?',
+        '## 4. Repair',
+        '## 5. Check the repair',
+        '## 6. Record and report',
+        'Never commit, push, merge or open a pull request.',
+        'change no file',
+        'Run nothing from it',
       ],
-      mustPrecedeStop: ['## Security and authority boundaries (mandatory)', '## Step 1: Find the diff', '## Step 3: Review it'],
-      mustMoveToSection: ['### Step 4.6: Collect and merge findings'],
-      gateAfterStop: undefined, // operational multi-STOP skill, like ship
+      mustPrecedeStop: ['Never commit, push, merge or open a pull request.', '## 2. Independent readers'],
+      mustMoveToSection: [],
+      gateAfterStop: undefined,
     },
     behavioral: 'plan',
-    maxSkeletonBytes: 14_200,
-    minUnionBytes: 25_000,
-    mustContain: ['confidence', 'CRITICAL', 'cross-cutting review', 'edge-case-audit'],
-    maxSizeRatio: 0.3, // 2026-12-23: the review is one page plus two readers' sections; measured 0.290 of the v1.64.1.0 union
+    maxSkeletonBytes: 8_400,
+    minUnionBytes: 9_000,
+    mustContain: ['CRITICAL', 'repair-check', 'serious'],
+    maxSizeRatio: 0.22,
   },
   codex: {
     skill: 'codex',
@@ -440,23 +395,6 @@ do not launch the downstream skill or open a browser.`,
     // command reference; 'aside repl' pins the Aside contract in the skeleton.
     mustContain: ['BEGIN/END UNTRUSTED EXTERNAL', 'snapshot -i', '@e refs', 'aside repl'],
   },
-  retro: {
-    skill: 'retro',
-    expectedSections: ['report-format.md'],
-    requiredReads: ['report-format.md'],
-    scenario:
-      'Run the repo-scoped weekly retrospective for the last 7 days on this repo. There is no origin remote — proceed with the local branch per the guard disclosure rules. The gstack-retro-metrics script is not installed, so follow the degraded path (compute the metrics manually with git). Skip any AskUserQuestion calls — this is non-interactive. Produce the full narrative retrospective report.',
-    staticInvariants: {
-      mustStayInSkeleton: ['gstack-retro-metrics', '### Step 2: Compute Metrics', '### Step 13: Save Retro History'],
-      mustPrecedeStop: ['### Step 2: Compute Metrics'],
-      mustMoveToSection: ['## Engineering Retro: [date range]', '### Team Breakdown', 'Plan Completion This Period'],
-      gateAfterStop: undefined,
-    },
-    behavioral: 'prompt',
-    maxSkeletonBytes: 52_070, // GST-3654 (2026-11-24, Garry "Do it" on B1): /ship installs as /gstack-ship because Claude Code keeps the name ship for its own built-in (#4775), so each line that names it grows by 7 bytes; was 52_049. Before that: GST-3157 (2026-11-19, Garry "Do it" on I1): Claude Code skills load the shared preamble and the start output at load time; was 51_669. GST-2774 (2026-11-14): the Claude catalog description keeps a when-to-use clause (GSTA-558: Opus 5.5 skipped /review and the planning skills when the listing said only what a skill is); measured 51,669 (before: 51,626 on a141e94). Before that: GST-2726 (2026-11-15, Garry: bring /plan-eng-review back): the EUREKA example names /plan-eng-review again; measured 51,626 (before: 51,619 on 81fb900). Before that: GSTA-96 hoist (2026-10-26): lowered from 73_450 by the shared preamble that moved to sections/preamble.md, keeping the pre-hoist headroom of 937 bytes; measured 50,685. Before: + v1.78 AUQ spawned-trigger objectivity (explicit declaration + interactive fence); measured 73_059
-    minUnionBytes: 50_800, // GST-4723 / B1.2a lean preamble (sections/preamble.md 23.3 KB -> 1.3 KB); measured union 56,504
-    mustContain: ['retrospective', '45-minute gap', 'Ship of the week', 'Praise'],
-  },
 
   // ── Token-reduction Phase 4 wave 4 (v1.69.x branch): design doctrine carve ──
   // (D3A: read-on-demand doctrine, requiredReads-guarded + loading eval)
@@ -551,12 +489,12 @@ do not launch the downstream skill or open a browser.`,
   },
 
   // ── pstack absorb C1 (2026-10-26, Garry "do it"): benchmark's first carve ──
-  // One lazy section: the seven questions that vet a measured speedup or
+  // Separate opt-in hunt before browser setup; seven questions vet a measured speedup or
   // regression before Phase 5 reports it. Setup, collection, baseline, budget
   // and trend phases stay always-loaded.
   benchmark: {
     skill: 'benchmark',
-    expectedSections: ['vet-the-number.md'],
+    expectedSections: ['win-hunt.md', 'vet-the-number.md'],
     requiredReads: ['vet-the-number.md'],
     scenario:
       'Walk /benchmark in SIMULATION — do not run bash, aside or a browser. A baseline exists and the current run already measured the dashboard page: LCP 1.6 s on the baseline, 1.1 s now, from one run per side on a laptop that was also building. Do NOT use AskUserQuestion. Before writing the Phase 5 comparison, read the pointed section, then report the verdict you would give for this delta and which of its questions decide it, and what you would run before calling it a speedup.',
