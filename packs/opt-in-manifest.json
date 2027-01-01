@@ -31,9 +31,10 @@
     },
     "ios": {
       "description": "iOS QA, fixes, Apple HIG design audits, and DebugBridge maintenance.",
-      "count": 5,
+      "count": 6,
       "skills": [
         "ios-clean",
+        "ios-design-guidelines",
         "ios-design-review",
         "ios-fix",
         "ios-qa",
@@ -324,6 +325,14 @@
       "template_path": "ios-clean/SKILL.md.tmpl"
     },
     {
+      "name": "ios-design-guidelines",
+      "dir": "ios-design-guidelines",
+      "pack": "ios",
+      "description": "Design or build iPhone and iPad screens to Apple's guidelines and patterns from shipping apps. (gstack)",
+      "path": "ios-design-guidelines/SKILL.md",
+      "template_path": "ios-design-guidelines/SKILL.md.tmpl"
+    },
+    {
       "name": "ios-design-review",
       "dir": "ios-design-review",
       "pack": "ios",
@@ -511,7 +520,7 @@
       "name": "spec",
       "dir": "spec",
       "pack": "dev-tools",
-      "description": "Turn vague intent into a precise, executable spec in five phases. Use for: spec this out, file an issue, write up a ticket. (gstack)",
+      "description": "Write an issue that's true, clear and right to build exactly as written. Use for: spec this out, file an issue, write up a ticket. (gstack)",
       "path": "spec/SKILL.md",
       "template_path": "spec/SKILL.md.tmpl"
     },

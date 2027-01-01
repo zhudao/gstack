@@ -119,12 +119,12 @@ moved past your checkout, a GET of `api.github.com`'s compare endpoint for the
 two commit SHAs. GitHub sees your IP address; nothing about you or your code is
 sent. With telemetry on, the same check also posts your gstack
 version and OS to gstack's Supabase. Turn the check off with
-`gstack-config set update_check false`.
+`gstack-config set update_check false`. `/gstack-upgrade` still asks GitHub for
+the newest version when you run it. That check sends nothing to gstack's Supabase.
 
 **Outside reviews (on by default; the first one prints a notice).** Plan
 reviews, `/autoplan --full`, `/review` and `/gstack-ship` adversarial passes, `/gstack-ship`'s design
-check, `/design-consultation`, `/office-hours`,
-`/spec` can
+check and `/design-consultation` can
 ask a second model for an independent review: Codex under Claude Code, Claude
 Code under Codex. That sends the review prompt and the relevant code, diff or
 plan to that provider, using your own Codex or Claude Code login. The first
